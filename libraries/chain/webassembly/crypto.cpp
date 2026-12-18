@@ -9,6 +9,7 @@
 #include <fc/crypto/k1_recover.hpp>
 #include <bn256/bn256.h>
 #include <bls12-381/bls12-381.hpp>
+#include <quantelope/pqc_core.hpp>
 
 // local helpers
 namespace {
@@ -429,6 +430,43 @@ namespace eosio::chain::webassembly {
       bls12_381::fp c = a->exp<8>(b);
       c.toBytesLE(std::span<uint8_t, 48>((uint8_t*)result.data(), 48), from_mont::yes);
       return return_code::success;
+   }
+
+   void interface::assert_mldsa65(span<const char> pk, span<const char> msg, span<const char> ctx, span<const char> sig) const {
+      context.trx_context.checktime();
+      const bool ok = quantelope::pqc::wasm_assert_mldsa65(
+         reinterpret_cast<const uint8_t*>(pk.data()),  pk.size(),
+         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+         reinterpret_cast<const uint8_t*>(ctx.data()), ctx.size(),
+         reinterpret_cast<const uint8_t*>(sig.data()), sig.size()
+      );
+      context.trx_context.checktime();
+      EOS_ASSERT(ok, crypto_api_exception, "Quantelope assert_mldsa65 verification failed");
+   }
+
+   void interface::assert_mldsa87(span<const char> pk, span<const char> msg, span<const char> ctx, span<const char> sig) const {
+      context.trx_context.checktime();
+      const bool ok = quantelope::pqc::wasm_assert_mldsa87(
+         reinterpret_cast<const uint8_t*>(pk.data()),  pk.size(),
+         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+         reinterpret_cast<const uint8_t*>(ctx.data()), ctx.size(),
+         reinterpret_cast<const uint8_t*>(sig.data()), sig.size()
+      );
+      context.trx_context.checktime();
+      EOS_ASSERT(ok, crypto_api_exception, "Quantelope assert_mldsa87 verification failed");
+   }
+
+   void interface::assert_wots_sha256(span<const char> pub_seed, uint32_t leaf_index, span<const char> msg_digest, span<const char> sig, span<const char> expected_pk) const {
+      context.trx_context.checktime();
+      const bool ok = quantelope::pqc::wasm_assert_wots_sha256(
+         reinterpret_cast<const uint8_t*>(pub_seed.data()),    pub_seed.size(),
+         leaf_index,
+         reinterpret_cast<const uint8_t*>(msg_digest.data()),  msg_digest.size(),
+         reinterpret_cast<const uint8_t*>(sig.data()),         sig.size(),
+         reinterpret_cast<const uint8_t*>(expected_pk.data()), expected_pk.size()
+      );
+      context.trx_context.checktime();
+      EOS_ASSERT(ok, crypto_api_exception, "Quantelope assert_wots_sha256 verification failed");
    }
 
 } // ns eosio::chain::webassembly

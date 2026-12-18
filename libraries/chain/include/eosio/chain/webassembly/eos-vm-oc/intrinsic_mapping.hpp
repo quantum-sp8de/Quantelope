@@ -278,7 +278,10 @@ inline constexpr auto get_intrinsic_table() {
       "env.bls_fp_mod",
       "env.bls_fp_mul",
       "env.bls_fp_exp",
-      "env.set_finalizers"
+      "env.set_finalizers",
+      "env.assert_mldsa65",
+      "env.assert_mldsa87",
+      "env.assert_wots_sha256"
    );
 }
 inline constexpr std::size_t find_intrinsic_index(std::string_view hf) {

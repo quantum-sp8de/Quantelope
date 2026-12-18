@@ -14,6 +14,10 @@ namespace fc { namespace crypto {
       size_t operator()(const webauthn::signature& sig) const {
          return sig.get_hash();
       }
+
+      size_t operator()(const mldsa65::signature_shim& sig) const {
+         return sig.get_hash();
+      }
    };
 
    static signature::storage_type sig_parse_base58(const std::string& base58str)
@@ -49,6 +53,9 @@ namespace fc { namespace crypto {
          },
          [&](const webauthn::signature& wa) {
             return static_cast<size_t>(wa.variable_size());
+         },
+         [&](const mldsa65::signature_shim& pq) {
+            return static_cast<size_t>(pq.variable_size());
          }
       }, _storage);
    }

@@ -40,6 +40,8 @@ enum class builtin_protocol_feature_t : uint32_t {
    disable_deferred_trxs_stage_2 = 23,
    savanna = 24,
    reserved_private_fork_protocol_features = 500000,
+   quantelope_pqc_signatures = 500001,
+   quantelope_pqc_dual_finality = 500002,
 };
 
 struct protocol_feature_subjective_restrictions {

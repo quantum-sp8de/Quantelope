@@ -1642,6 +1642,19 @@ void producer_plugin_impl::plugin_startup() {
             start_write_window();
          }
 
+         if (const char* auto_pre = std::getenv("QUANTELOPE_AUTO_PREACTIVATE_GENESIS");
+             auto_pre && std::string_view(auto_pre) == "1" &&
+             !chain.is_builtin_activated(chain::builtin_protocol_feature_t::preactivate_feature)) {
+            if (auto pre_dig = chain.get_protocol_feature_manager().get_builtin_digest(
+                   chain::builtin_protocol_feature_t::preactivate_feature)) {
+               producer_plugin::scheduled_protocol_feature_activations sched;
+               sched.protocol_features_to_activate.push_back(*pre_dig);
+               schedule_protocol_feature_activations(sched);
+               ilog("Quantelope hardened genesis: auto-scheduled PREACTIVATE_FEATURE (${d}) without producer_api_plugin",
+                    ("d", *pre_dig));
+            }
+         }
+
          schedule_production_loop();
 
          ilog("producer plugin:  plugin_startup() end");

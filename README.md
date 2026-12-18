@@ -2,7 +2,7 @@
 
 **Post-quantum Layer-1 blockchain core — Savanna finality with NIST FIPS 204 ML-DSA signatures.**
 
-Quantelope is a fork of [AntelopeIO/spring](https://github.com/AntelopeIO/spring) `v1.0.3`
+Quantelope is a fork of [AntelopeIO/spring](https://github.com/AntelopeIO/spring) `v1.2.2`
 (Savanna consensus, 1-second BLS12-381 finality) extended with post-quantum cryptography
 at the consensus layer itself — not bolted on at the wallet, but wired into block production,
 voting, and finality.
@@ -23,7 +23,7 @@ Implementation properties:
   material, with fuzz harnesses and a **secret-taint harness** guarding against
   branch-on-secret regressions
 - Namespace `quantelope::pqc`, binaries `quanteloped` (node daemon) and
-  `quantelope-util v1.0.3-quantelope-pqc`
+  `quantelope-util v1.2.2-quantelope-pqc`
 
 ## Live public testnet
 

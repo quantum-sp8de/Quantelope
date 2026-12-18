@@ -129,7 +129,8 @@ inline void poly_pointwise_acc(const Poly& a, const Poly& b, Poly& acc) noexcept
 inline void power2round(int32_t r_in, int32_t& r1, int32_t& r0) noexcept {
     const int32_t r = cmod_q(r_in);
     int32_t rem = r & ((1 << MLDSA_D) - 1);
-    if (rem > (1 << (MLDSA_D - 1))) rem -= (1 << MLDSA_D);
+    // Branch-free (secret t): subtract 2^D iff rem > 2^(D-1)
+    rem -= (1 << MLDSA_D) & ((((1 << (MLDSA_D - 1)) - rem)) >> 31);
     r0 = rem;
     r1 = (r - r0) >> MLDSA_D;
 }
@@ -137,15 +138,16 @@ inline void power2round(int32_t r_in, int32_t& r1, int32_t& r0) noexcept {
 inline void decompose(int32_t r_in, int32_t& r1, int32_t& r0) noexcept {
     const int32_t r = cmod_q(r_in);
     const int32_t two_g2 = 2 * MLDSA_GAMMA2;
-    int32_t rem = r % two_g2;
-    if (rem > MLDSA_GAMMA2) rem -= two_g2;
-    if (r - rem == MLDSA_Q - 1) {
-        r1 = 0;
-        r0 = rem - 1;
-    } else {
-        r1 = (r - rem) / two_g2;
-        r0 = rem;
-    }
+    const uint32_t r_u = static_cast<uint32_t>(r);  // r is canonical, in [0, q)
+    int32_t rem = static_cast<int32_t>(r_u % static_cast<uint32_t>(two_g2));  // constant divisor -> multiply/shift
+    // Branch-free: subtract two_g2 iff rem > GAMMA2 (mask is all-ones when GAMMA2 - rem < 0)
+    rem -= two_g2 & ((MLDSA_GAMMA2 - rem) >> 31);
+    // Branch-free edge case: m = -1 iff (r - rem) == Q-1, else 0
+    const uint32_t d = static_cast<uint32_t>((r - rem) ^ (MLDSA_Q - 1));
+    const int32_t m = static_cast<int32_t>((d - 1U) & ~d) >> 31;
+    // (r - rem) >= 0 always (rem <= r), so use unsigned division: no signed-division fix-up code paths
+    r1 = static_cast<int32_t>(static_cast<uint32_t>(r - rem) / static_cast<uint32_t>(two_g2)) & ~m;
+    r0 = rem + m;
 }
 
 inline int32_t high_bits(int32_t r) noexcept {
@@ -202,9 +204,8 @@ void pack_bits(const int32_t* vals, size_t count, unsigned bits, uint8_t* out) n
     for (size_t i = 0; i < count; ++i) {
         const uint32_t v = static_cast<uint32_t>(vals[i]);
         for (unsigned b = 0; b < bits; ++b) {
-            if ((v >> b) & 1U) {
-                out[bp >> 3U] |= static_cast<uint8_t>(1U << (bp & 7U));
-            }
+            // Branch-free: values may be secret (s1, s2, t0 when encoding the secret key)
+            out[bp >> 3U] |= static_cast<uint8_t>(((v >> b) & 1U) << (bp & 7U));
             ++bp;
         }
     }

@@ -278,8 +278,6 @@ namespace eosio::chain {
 
       std::optional<qc_t> get_best_qc(block_num_type block_num) const;
       std::optional<dual_qc_t> get_best_dual_qc(block_num_type block_num, const digest_type& strong_digest) const;
-      // verify qc against active and pending policy
-      void verify_qc(const qc_t& qc, const digest_type& strong_digest, const weak_digest_t& weak_digest) const;
       qc_vote_metrics_t vote_metrics(const qc_t& qc) const;
 
       // return qc missing vote's finalizers

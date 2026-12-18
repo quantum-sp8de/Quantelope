@@ -4,6 +4,8 @@
 #include <fc/crypto/bls_utils.hpp>
 #include <fc/io/cfile.hpp>
 #include <fc/io/datastream_crc.hpp>
+#include <quantelope/pqc_core.hpp>
+#include <sp8de/secure_buffer.hpp>
 #include <compare>
 #include <mutex>
 #include <ranges>
@@ -61,9 +63,45 @@ namespace eosio::chain {
 
       bls_private_key               priv_key;
       finalizer_safety_information  fsi;
+      bool                          has_pq_key{false};
+      quantelope::pqc::RawMldsa65Pk pq_pub_key{};
+      quantelope::pqc::RawMldsa65Sk pq_priv_key{};
+
+      finalizer() = default;
+      finalizer(const finalizer&) = default;
+      finalizer& operator=(const finalizer&) = default;
+      finalizer(finalizer&& other) noexcept
+         : priv_key(std::move(other.priv_key))
+         , fsi(std::move(other.fsi))
+         , has_pq_key(other.has_pq_key)
+         , pq_pub_key(other.pq_pub_key)
+         , pq_priv_key(other.pq_priv_key)
+      {
+         sp8de::enclave::secure_zero(other.pq_priv_key.data(), other.pq_priv_key.size());
+         other.has_pq_key = false;
+      }
+      finalizer& operator=(finalizer&& other) noexcept {
+         if (this != &other) {
+            sp8de::enclave::secure_zero(pq_priv_key.data(), pq_priv_key.size());
+            priv_key = std::move(other.priv_key);
+            fsi = std::move(other.fsi);
+            has_pq_key = other.has_pq_key;
+            pq_pub_key = other.pq_pub_key;
+            pq_priv_key = other.pq_priv_key;
+            sp8de::enclave::secure_zero(other.pq_priv_key.data(), other.pq_priv_key.size());
+            other.has_pq_key = false;
+         }
+         return *this;
+      }
+      ~finalizer() {
+         sp8de::enclave::secure_zero(pq_priv_key.data(), pq_priv_key.size());
+      }
 
       vote_result  decide_vote(const block_state_ptr& bsp);
-      vote_message_ptr maybe_vote(const bls_public_key& pub_key, const block_state_ptr& bsp, const digest_type& digest);
+      vote_message_ptr maybe_vote(const bls_public_key& pub_key, const block_state_ptr& bsp, const digest_type& digest,
+                                  const finalizer_authority_ptr& active_auth = {},
+                                  const finalizer_authority_ptr& pending_auth = {},
+                                  bool pq_dual_active = false);
       // finalizer has voted strong, update fsi if it does not already contain vote or better
       bool maybe_update_fsi(const block_state_ptr& bsp);
    };
@@ -108,7 +146,7 @@ namespace eosio::chain {
       {}
 
       template<class F> // thread safe, F(vote_t)
-      void maybe_vote(const block_state_ptr& bsp, F&& process_vote) {
+      void maybe_vote(const block_state_ptr& bsp, F&& process_vote, bool pq_dual_active = false) {
          if (finalizers.empty())
             return;
 
@@ -140,7 +178,7 @@ namespace eosio::chain {
             // don't shortcut in_pending as we want to signal both active_auth & pending_auth if appropriate
             bool in_pending = bsp->pending_finalizer_policy && in_policy(pending_auth, bsp->pending_finalizer_policy->second, f.first);
             if (in_active || in_pending) {
-               vote_message_ptr vote_msg = f.second.maybe_vote(f.first, bsp, bsp->strong_digest);
+               vote_message_ptr vote_msg = f.second.maybe_vote(f.first, bsp, bsp->strong_digest, active_auth, pending_auth, pq_dual_active);
                if (vote_msg)
                   votes.push_back(vote_t{std::move(vote_msg), std::move(active_auth), std::move(pending_auth)});
             }
@@ -176,7 +214,8 @@ namespace eosio::chain {
       void    set_default_safety_information(const fsi_t& fsi);
 
       /// only call on startup
-      void    set_keys(const std::map<std::string, std::string>& finalizer_keys);
+      void    set_keys(const std::map<std::string, std::string>& finalizer_keys,
+                       const std::map<std::string, std::array<uint8_t, 32>>& pq_finalizer_seeds = {});
 
       // following two member functions could be private, but are used in testing, not thread safe
       bool    save_finalizer_safety_info() const;

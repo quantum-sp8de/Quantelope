@@ -36,6 +36,10 @@ namespace fc { namespace crypto {
 
          size_t variable_size() const;
 
+         static signature from_mldsa65(const mldsa65::signature_shim& s) {
+            return signature(storage_type(s));
+         }
+
       private:
          storage_type _storage;
 

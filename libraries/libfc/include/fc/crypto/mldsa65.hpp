@@ -9,6 +9,7 @@
 #include <fc/crypto/sha512.hpp>
 #include <fc/exception/exception.hpp>
 #include <quantelope/pqc_core.hpp>
+#include <sp8de/secure_buffer.hpp>
 #include <cstring>
 
 namespace fc::crypto::mldsa65 {
@@ -69,7 +70,8 @@ struct private_key_shim : public crypto::shim<private_key_secret> {
         quantelope::pqc::PubKeyCommit33 com{};
         std::memcpy(xi.data(), _data.data(), 32U);
         FC_ASSERT(quantelope::pqc::generate_keypair_from_seed(xi, pk, sk, com), "ML-DSA-65 keygen failed");
-        std::memset(sk.data(), 0, sk.size());
+        sp8de::enclave::secure_zero(xi.data(), xi.size());
+        sp8de::enclave::secure_zero(sk.data(), sk.size());
         public_key_data out{};
         std::memcpy(out.data, com.data(), com.size());
         return public_key_type(out);
@@ -85,8 +87,9 @@ struct private_key_shim : public crypto::shim<private_key_secret> {
         std::memcpy(xi.data(), _data.data(), 32U);
         std::memcpy(dig.data(), digest.data(), 32U);
         FC_ASSERT(quantelope::pqc::generate_keypair_from_seed(xi, pk, sk, com), "ML-DSA-65 keygen failed");
+        sp8de::enclave::secure_zero(xi.data(), xi.size());
         const bool ok = quantelope::pqc::sign_transaction_digest(sk, pk, dig, wit);
-        std::memset(sk.data(), 0, sk.size());
+        sp8de::enclave::secure_zero(sk.data(), sk.size());
         FC_ASSERT(ok, "ML-DSA-65 signing failed");
         compact_signature out{};
         std::memcpy(out.data, wit.data(), wit.size());

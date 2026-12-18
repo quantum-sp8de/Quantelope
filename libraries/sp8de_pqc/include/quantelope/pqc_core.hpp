@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,6 +125,34 @@ struct PqFinalizerAuthority {
     RawMldsa65Pk pubkey_1952b{};
 };
 
+inline bool parse_pqpk_from_description(std::string_view desc, RawMldsa65Pk& out_pk) noexcept {
+    constexpr std::string_view tag = "pqpk:";
+    const size_t pos = desc.find(tag);
+    if (pos == std::string_view::npos) return false;
+    const size_t hex_start = pos + tag.size();
+    constexpr size_t hex_len = MLDSA65_RAW_PK_BYTES * 2U;
+    if (desc.size() < hex_start + hex_len) return false;
+    auto hex_nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0U; i < MLDSA65_RAW_PK_BYTES; ++i) {
+        const int hi = hex_nibble(desc[hex_start + 2U * i]);
+        const int lo = hex_nibble(desc[hex_start + 2U * i + 1U]);
+        if (hi < 0 || lo < 0) return false;
+        out_pk[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    if (desc.size() > hex_start + hex_len) {
+        const char tail = desc[hex_start + hex_len];
+        if ((tail >= '0' && tail <= '9') || (tail >= 'a' && tail <= 'f') || (tail >= 'A' && tail <= 'F')) {
+            return false; // trailing hex character means malformed length != 3904
+        }
+    }
+    return true;
+}
+
 struct PqFinalizerPolicy {
     uint64_t                          generation       = 1ULL;
     uint64_t                          quorum_threshold = 0ULL; // >= (2 * sum(weight)) / 3 + 1
@@ -141,6 +170,31 @@ struct PqQuorumCertExtensionV1 {
 
     QUANTELOPE_API std::vector<uint8_t> pack_fc_bytes() const;
     QUANTELOPE_API static bool unpack_fc_bytes(const uint8_t* data, size_t len, PqQuorumCertExtensionV1& out);
+};
+
+// Version 2 canonical 0x5051 certificate: supports distributed strong & weak votes AND active + pending policy rotation.
+struct PqPolicyQcSigsV2 {
+    uint64_t                   policy_generation = 1ULL;
+    std::vector<uint16_t>      strong_indices{}; // Strictly ascending indices into finalizers
+    std::vector<RawMldsa65Sig> strong_sigs{};    // Signed with is_strong=true (strong_digest)
+    std::vector<uint16_t>      weak_indices{};   // Strictly ascending, strictly disjoint from strong_indices
+    std::vector<RawMldsa65Sig> weak_sigs{};      // Signed with is_strong=false (weak_digest)
+
+    QUANTELOPE_API void append_fc_bytes(std::vector<uint8_t>& buf) const;
+    QUANTELOPE_API static bool read_fc_bytes(const uint8_t* data, size_t len, size_t& pos, PqPolicyQcSigsV2& out);
+    QUANTELOPE_API std::vector<uint8_t> pack_fc_bytes() const;
+    QUANTELOPE_API static bool unpack_fc_bytes(const uint8_t* data, size_t len, PqPolicyQcSigsV2& out);
+};
+
+struct PqQuorumCertExtensionV2 {
+    uint8_t                         version = 2U;
+    uint32_t                        qc_block_num = 0U;
+    Bytes32                         savanna_qc_digest{};
+    PqPolicyQcSigsV2                active_policy_sigs{};
+    std::optional<PqPolicyQcSigsV2> pending_policy_sigs{};
+
+    QUANTELOPE_API std::vector<uint8_t> pack_fc_bytes() const;
+    QUANTELOPE_API static bool unpack_fc_bytes(const uint8_t* data, size_t len, PqQuorumCertExtensionV2& out);
 };
 
 QUANTELOPE_API Bytes32 compute_pq_finalizer_pop_digest(
@@ -168,12 +222,29 @@ QUANTELOPE_API bool sign_pq_qc_vote(
     RawMldsa65Sig&      out_vote_sig_3309b
 ) noexcept;
 
+QUANTELOPE_API bool verify_pq_qc_single_vote(
+    const RawMldsa65Pk&  pk_1952b,
+    const Bytes32&       savanna_qc_digest_32b,
+    bool                 is_strong,
+    const RawMldsa65Sig& vote_sig_3309b
+) noexcept;
+
 // Fail-closed consensus verification of `0x5051` PQ Quorum Certificate extension:
 // Rejects missing/empty policy, non-ascending or out-of-range signer indices, any single
 // invalid ML-DSA-65 signature, digest mismatch, or total verified weight < quorum_threshold.
 QUANTELOPE_API bool verify_pq_quorum_certificate(
     const PqFinalizerPolicy&       policy,
     const PqQuorumCertExtensionV1& pq_qc,
+    const Bytes32&                 expected_savanna_qc_digest_32b,
+    uint32_t                       expected_qc_block_num,
+    bool                           expected_is_strong,
+    unsigned                       worker_threads = 0U
+);
+
+QUANTELOPE_API bool verify_pq_quorum_certificate_v2(
+    const PqFinalizerPolicy&       active_policy,
+    const PqFinalizerPolicy*       pending_policy,
+    const PqQuorumCertExtensionV2& pq_qc,
     const Bytes32&                 expected_savanna_qc_digest_32b,
     uint32_t                       expected_qc_block_num,
     bool                           expected_is_strong,
@@ -243,6 +314,19 @@ QUANTELOPE_API int32_t quantelope_mldsa65_verify_qc_vote(
     const uint8_t* sig_3309b
 );
 
+QUANTELOPE_API int32_t quantelope_mldsa65_prove_pop(
+    uint64_t       finalizer_name_u64,
+    const uint8_t* pk_1952b,
+    const uint8_t* sk_4032b,
+    uint8_t*       out_pop_sig_3309b
+);
+
+QUANTELOPE_API int32_t quantelope_mldsa65_verify_pop(
+    uint64_t       finalizer_name_u64,
+    const uint8_t* pk_1952b,
+    const uint8_t* pop_sig_3309b
+);
+
 QUANTELOPE_API int32_t quantelope_compute_pubkey_commitment(
     const uint8_t* pk_1952b,
     uint8_t*       out_commit_33b
@@ -285,6 +369,25 @@ QUANTELOPE_API int32_t quantelope_verify_pq_qc_packed(
     size_t          finalizer_count,
     const uint64_t* weights_arr,
     const uint8_t*  pubkeys_flat_1952b,
+    const uint8_t*  pq_qc_packed,
+    size_t          pq_qc_packed_len,
+    const uint8_t*  expected_savanna_qc_digest_32b,
+    uint32_t        expected_qc_block_num,
+    uint8_t         expected_is_strong,
+    uint32_t        worker_threads
+);
+
+QUANTELOPE_API int32_t quantelope_verify_pq_qc_v2(
+    uint64_t        active_generation,
+    uint64_t        active_threshold,
+    size_t          active_count,
+    const uint64_t* active_weights_arr,
+    const uint8_t*  active_pubkeys_flat_1952b,
+    uint64_t        pending_generation,
+    uint64_t        pending_threshold,
+    size_t          pending_count,
+    const uint64_t* pending_weights_arr,
+    const uint8_t*  pending_pubkeys_flat_1952b,
     const uint8_t*  pq_qc_packed,
     size_t          pq_qc_packed_len,
     const uint8_t*  expected_savanna_qc_digest_32b,

@@ -670,9 +670,10 @@ namespace eosio {
    constexpr uint16_t proto_leap_initial = 7;              // leap client, needed because none of the 2.1 versions are supported
    constexpr uint16_t proto_block_range = 8;               // include block range in notice_message
    constexpr uint16_t proto_savanna = 9;                   // savanna
+   constexpr uint16_t proto_quantelope = 10;               // quantelope pqc vote_message v2
 #pragma GCC diagnostic pop
 
-   constexpr uint16_t net_version_max = proto_savanna;
+   constexpr uint16_t net_version_max = proto_quantelope;
 
    /**
     * Index by start_block_num

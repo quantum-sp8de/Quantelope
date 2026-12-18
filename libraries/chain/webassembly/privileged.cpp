@@ -9,6 +9,7 @@
 #include <eosio/chain/finality/finalizer_authority.hpp>
 
 #include <fc/io/datastream.hpp>
+#include <quantelope/pqc_core.hpp>
 
 #include <vector>
 #include <set>
@@ -185,6 +186,8 @@ namespace eosio { namespace chain { namespace webassembly {
 
       chain::finalizer_policy finpol;
       finpol.threshold = abi_finpol.threshold;
+      const bool pq_dual_active = context.control.is_builtin_activated(chain::builtin_protocol_feature_t::quantelope_pqc_dual_finality);
+      std::set<quantelope::pqc::RawMldsa65Pk> unique_pq_keys;
       for (auto& f: finalizers) {
          EOS_ASSERT( f.description.size() <= config::max_finalizer_description_size, wasm_execution_error,
                      "Finalizer description greater than ${s}", ("s", config::max_finalizer_description_size) );
@@ -195,6 +198,13 @@ namespace eosio { namespace chain { namespace webassembly {
          fc::crypto::blslib::bls_public_key pk(std::span<const uint8_t,96>(f.public_key.data(), 96));
          EOS_ASSERT( unique_finalizer_keys.insert(pk).second, wasm_execution_error,
                      "Duplicate public key: ${pk}", ("pk", pk.to_string()) );
+         if (pq_dual_active) {
+            quantelope::pqc::RawMldsa65Pk pq_pk{};
+            EOS_ASSERT( quantelope::pqc::parse_pqpk_from_description(f.description, pq_pk), wasm_execution_error,
+                        "Finalizer missing valid 1952-byte ML-DSA-65 pqpk in description while QUANTELOPE_PQC_DUAL_FINALITY is active" );
+            EOS_ASSERT( unique_pq_keys.insert(pq_pk).second, wasm_execution_error,
+                        "Duplicate ML-DSA-65 pqpk across finalizers in set_finalizers" );
+         }
          finpol.finalizers.push_back(chain::finalizer_authority{.description = std::move(f.description),
                                                                 .weight = f.weight,
                                                                 .public_key{pk}});

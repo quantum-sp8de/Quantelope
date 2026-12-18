@@ -6,6 +6,13 @@
 #include "pqc_keccak_internal.hpp"
 #include "sp8de/secure_buffer.hpp"
 
+#ifdef QUANTELOPE_CTGRIND_DECLASSIFY
+#include <valgrind/memcheck.h>
+#define QNT_CT_DECLASSIFY(ptr, len) VALGRIND_MAKE_MEM_DEFINED((ptr), (len))
+#else
+#define QNT_CT_DECLASSIFY(ptr, len) ((void)0)
+#endif
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -59,18 +66,20 @@ static constexpr std::array<int32_t, 256> MLDSA_ZETAS = make_mldsa_zetas();
 
 inline int32_t cmod_q(int64_t a) noexcept {
     int64_t r = a % MLDSA_Q;
-    if (r < 0) r += MLDSA_Q;
+    r += static_cast<int64_t>(MLDSA_Q) & (r >> 63);
     return static_cast<int32_t>(r);
 }
 
 inline int32_t add_q(int32_t a, int32_t b) noexcept {
     int32_t s = a + b;
-    return (s >= MLDSA_Q) ? (s - MLDSA_Q) : s;
+    s -= MLDSA_Q & ((MLDSA_Q - 1 - s) >> 31);
+    return s;
 }
 
 inline int32_t sub_q(int32_t a, int32_t b) noexcept {
     int32_t d = a - b;
-    return (d < 0) ? (d + MLDSA_Q) : d;
+    d += MLDSA_Q & (d >> 31);
+    return d;
 }
 
 inline int32_t mul_q(int32_t a, int32_t b) noexcept {
@@ -79,7 +88,7 @@ inline int32_t mul_q(int32_t a, int32_t b) noexcept {
 
 inline int32_t centered_mod_q(int32_t a) noexcept {
     int32_t r = cmod_q(a);
-    if (r > (MLDSA_Q - 1) / 2) r -= MLDSA_Q;
+    r -= MLDSA_Q & (((MLDSA_Q - 1) / 2 - r) >> 31);
     return r;
 }
 
@@ -163,7 +172,10 @@ inline int32_t low_bits(int32_t r) noexcept {
 }
 
 inline uint8_t make_hint(int32_t z, int32_t r) noexcept {
-    return static_cast<uint8_t>(high_bits(r) != high_bits(add_q(cmod_q(r), cmod_q(z))) ? 1U : 0U);
+    const int32_t r1_a = high_bits(r);
+    const int32_t r1_b = high_bits(add_q(cmod_q(r), cmod_q(z)));
+    const uint32_t d = static_cast<uint32_t>(r1_a ^ r1_b);
+    return static_cast<uint8_t>((d | (0U - d)) >> 31U);
 }
 
 inline int32_t use_hint(uint8_t h, int32_t r) noexcept {
@@ -181,8 +193,10 @@ inline int32_t poly_inf_norm_centered(const Poly& p) noexcept {
     int32_t mx = 0;
     for (size_t i = 0; i < MLDSA_N; ++i) {
         const int32_t v = centered_mod_q(p[i]);
-        const int32_t av = (v < 0) ? -v : v;
-        if (av > mx) mx = av;
+        const uint32_t m = static_cast<uint32_t>(v >> 31);
+        const int32_t av = static_cast<int32_t>((static_cast<uint32_t>(v) ^ m) - m);
+        const int32_t diff = mx - av;
+        mx -= diff & (diff >> 31);
     }
     return mx;
 }
@@ -190,8 +204,11 @@ inline int32_t poly_inf_norm_centered(const Poly& p) noexcept {
 inline int32_t poly_inf_norm_signed(const Poly& p) noexcept {
     int32_t mx = 0;
     for (size_t i = 0; i < MLDSA_N; ++i) {
-        const int32_t av = (p[i] < 0) ? -p[i] : p[i];
-        if (av > mx) mx = av;
+        const int32_t v = p[i];
+        const uint32_t m = static_cast<uint32_t>(v >> 31);
+        const int32_t av = static_cast<int32_t>((static_cast<uint32_t>(v) ^ m) - m);
+        const int32_t diff = mx - av;
+        mx -= diff & (diff >> 31);
     }
     return mx;
 }
@@ -256,12 +273,15 @@ bool unpack_eta(const uint8_t* in, Poly& s) noexcept {
     int32_t tmp[256];
     sp8de::pqc_detail::SecretWipeGuard z_tmp(tmp, sizeof(tmp));
     unpack_bits(in, 256U, BITS, tmp);
+    uint32_t bad = 0U;
     for (size_t i = 0; i < 256U; ++i) {
-        if (tmp[i] > 2 * ETA) {
-            sp8de::enclave::secure_zero(&s, sizeof(s));
-            return false;
-        }
+        bad |= static_cast<uint32_t>(2 * ETA - tmp[i]) >> 31U;
         s[i] = ETA - tmp[i];
+    }
+    QNT_CT_DECLASSIFY(&bad, sizeof(bad));
+    if (bad != 0U) {
+        sp8de::enclave::secure_zero(&s, sizeof(s));
+        return false;
     }
     return true;
 }
@@ -387,6 +407,7 @@ struct MlDsaImpl {
         sp8de::enclave::secure_zero(seed_in, sizeof(seed_in));
 
         const uint8_t* rho       = expanded.data();
+        QNT_CT_DECLASSIFY(rho, 32U); // rho is public seed in pk
         const uint8_t* rho_prime = expanded.data() + 32U;
         const uint8_t* key_k     = expanded.data() + 96U;
 
@@ -460,6 +481,8 @@ struct MlDsaImpl {
         const uint8_t* rho   = sk;
         const uint8_t* key_k = sk + 32U;
         const uint8_t* tr    = sk + 64U;
+        QNT_CT_DECLASSIFY(rho, 32U); // public A seed stored in sk
+        QNT_CT_DECLASSIFY(tr, 64U);  // public H(pk) stored in sk
 
         Poly s1_hat[L]{}, s2_hat[K]{}, t0_hat[K]{};
         sp8de::pqc_detail::ScopeZero z_s1_hat(s1_hat, sizeof(s1_hat));
@@ -553,6 +576,7 @@ struct MlDsaImpl {
             c_sp.finalize(0x1FU);
             uint8_t c_tilde[C_TILDE_BYTES];
             c_sp.squeeze(c_tilde, C_TILDE_BYTES);
+            QNT_CT_DECLASSIFY(c_tilde, C_TILDE_BYTES); // public commitment hash
 
             Poly c_hat{};
             sample_in_ball(c_tilde, C_TILDE_BYTES, TAU, c_hat);
@@ -570,11 +594,15 @@ struct MlDsaImpl {
                 for (size_t i = 0; i < MLDSA_N; ++i) {
                     z[r][i] = add_q(cmod_q(y[r][i]), cs1[i]);
                 }
-                if (poly_inf_norm_centered(z[r]) >= MLDSA_GAMMA1 - BETA) {
+                const int32_t z_inf = poly_inf_norm_centered(z[r]);
+                bool r_bad = (z_inf >= MLDSA_GAMMA1 - BETA);
+                QNT_CT_DECLASSIFY(&r_bad, sizeof(r_bad));
+                if (r_bad) {
                     reject = true;
                     break;
                 }
             }
+            QNT_CT_DECLASSIFY(&reject, sizeof(reject));
             if (reject) continue;
 
             // r0 = LowBits(w - c * s2)
@@ -589,11 +617,14 @@ struct MlDsaImpl {
                 Poly r0_p{};
                 sp8de::pqc_detail::ScopeZero z_r0(&r0_p, sizeof(r0_p));
                 for (size_t i = 0; i < MLDSA_N; ++i) r0_p[i] = low_bits(w_minus_cs2[r][i]);
-                if (poly_inf_norm_signed(r0_p) >= MLDSA_GAMMA2 - BETA) {
+                bool r0_bad = (poly_inf_norm_signed(r0_p) >= MLDSA_GAMMA2 - BETA);
+                QNT_CT_DECLASSIFY(&r0_bad, sizeof(r0_bad));
+                if (r0_bad) {
                     reject = true;
                     break;
                 }
             }
+            QNT_CT_DECLASSIFY(&reject, sizeof(reject));
             if (reject) continue;
 
             // Hints h = MakeHint(-c*t0, w - c*s2 + c*t0)
@@ -605,14 +636,18 @@ struct MlDsaImpl {
                 sp8de::pqc_detail::ScopeZero z_ct0(&ct0, sizeof(ct0));
                 poly_pointwise_acc(c_hat, t0_hat[r], ct0);
                 mldsa_inv_ntt(ct0);
-                if (poly_inf_norm_centered(ct0) >= MLDSA_GAMMA2) {
+                bool ct0_bad = (poly_inf_norm_centered(ct0) >= MLDSA_GAMMA2);
+                QNT_CT_DECLASSIFY(&ct0_bad, sizeof(ct0_bad));
+                if (ct0_bad) {
                     reject = true;
                     break;
                 }
                 for (size_t i = 0; i < MLDSA_N; ++i) {
-                    const int32_t neg_ct0 = (MLDSA_Q - ct0[i]) % MLDSA_Q;
+                    const int32_t neg_ct0 = sub_q(0, ct0[i]);
                     const int32_t base_r  = add_q(w_minus_cs2[r][i], ct0[i]);
-                    if (make_hint(neg_ct0, base_r) == 1U) {
+                    uint8_t hbit = make_hint(neg_ct0, base_r);
+                    QNT_CT_DECLASSIFY(&hbit, sizeof(hbit));
+                    if (hbit == 1U) {
                         if (hint_idx >= OMEGA) {
                             reject = true;
                             break;
@@ -623,6 +658,7 @@ struct MlDsaImpl {
                 if (reject) break;
                 hint_buf[OMEGA + r] = static_cast<uint8_t>(hint_idx);
             }
+            QNT_CT_DECLASSIFY(&reject, sizeof(reject));
             if (reject) continue;
 
             // Encode signature = c_tilde || z || h

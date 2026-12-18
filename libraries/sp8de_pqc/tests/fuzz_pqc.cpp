@@ -28,9 +28,12 @@ namespace {
 
 struct Fixture {
     PqFinalizerPolicy policy;
-    std::array<RawMldsa65Sk, 3> sks{};
+    PqFinalizerPolicy pending_policy;
+    std::array<RawMldsa65Sk, 4> sks{};
     PqQuorumCertExtensionV1 valid_qc;
     std::vector<uint8_t> valid_qc_bytes;
+    PqQuorumCertExtensionV2 valid_qc_v2;
+    std::vector<uint8_t> valid_qc_v2_bytes;
     Bytes32 digest{};
     RawMldsa65Pk pk{};
     RawMldsa65Sk sk{};
@@ -40,17 +43,24 @@ struct Fixture {
 
     Fixture() {
         policy.generation = 7ULL;
-        for (size_t i = 0; i < 3; ++i) {
+        pending_policy.generation = 8ULL;
+        std::array<RawMldsa65Pk, 4> pks{};
+        for (size_t i = 0; i < 4; ++i) {
             Bytes32 seed{};
             for (size_t b = 0; b < 32; ++b) seed[b] = static_cast<uint8_t>(0x30 + i * 17 + b);
-            PqFinalizerAuthority fa;
-            fa.finalizer_name_u64 = i + 1;
-            fa.weight = 1ULL;
             PubKeyCommit33 com{};
-            if (!generate_keypair_from_seed(seed, fa.pubkey_1952b, sks[i], com)) std::abort();
-            policy.finalizers.push_back(fa);
+            if (!generate_keypair_from_seed(seed, pks[i], sks[i], com)) std::abort();
+            if (i < 3) {
+                PqFinalizerAuthority fa{i + 1, 1ULL, pks[i]};
+                policy.finalizers.push_back(fa);
+            }
+            if (i >= 1) {
+                PqFinalizerAuthority fp{i + 1, 1ULL, pks[i]};
+                pending_policy.finalizers.push_back(fp);
+            }
         }
-        policy.quorum_threshold = 3ULL;  // floor((2*3)/3)+1 = 3
+        policy.quorum_threshold = 3ULL;
+        pending_policy.quorum_threshold = 3ULL;
         for (size_t b = 0; b < 32; ++b) digest[b] = static_cast<uint8_t>(0xA0 + b);
         valid_qc.version = 1U;
         valid_qc.policy_generation = policy.generation;
@@ -65,6 +75,22 @@ struct Fixture {
         }
         valid_qc_bytes = valid_qc.pack_fc_bytes();
         if (!verify_pq_quorum_certificate(policy, valid_qc, digest, 1234U, true, 1U)) std::abort();
+
+        valid_qc_v2.version = 2U;
+        valid_qc_v2.qc_block_num = 1234U;
+        valid_qc_v2.savanna_qc_digest = digest;
+        valid_qc_v2.active_policy_sigs.policy_generation = policy.generation;
+        valid_qc_v2.active_policy_sigs.strong_indices = {0U, 1U, 2U};
+        valid_qc_v2.active_policy_sigs.strong_sigs = valid_qc.signatures;
+        PqPolicyQcSigsV2 pend;
+        pend.policy_generation = pending_policy.generation;
+        pend.strong_indices = {0U, 1U, 2U};
+        RawMldsa65Sig s3{};
+        if (!sign_pq_qc_vote(sks[3], digest, true, s3)) std::abort();
+        pend.strong_sigs = {valid_qc.signatures[1], valid_qc.signatures[2], s3};
+        valid_qc_v2.pending_policy_sigs = std::move(pend);
+        valid_qc_v2_bytes = valid_qc_v2.pack_fc_bytes();
+        if (!verify_pq_quorum_certificate_v2(policy, &pending_policy, valid_qc_v2, digest, 1234U, true, 1U)) std::abort();
 
         Bytes32 s2{};
         for (size_t b = 0; b < 32; ++b) s2[b] = static_cast<uint8_t>(0x77 ^ b);
@@ -174,6 +200,67 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     return 0;
 }
 
+#elif defined(FUZZ_TARGET_QC_V2)
+
+extern "C" int LLVMFuzzerInitialize(int*, char***) {
+    if (const char* out = std::getenv("QC_V2_SEED_OUT")) {
+        FILE* f = std::fopen(out, "wb");
+        if (f) {
+            std::fwrite(fx().valid_qc_v2_bytes.data(), 1, fx().valid_qc_v2_bytes.size(), f);
+            std::fclose(f);
+        }
+        std::exit(0);
+    }
+    return 0;
+}
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    Fixture& F = fx();
+    PqQuorumCertExtensionV2 qc;
+    if (!PqQuorumCertExtensionV2::unpack_fc_bytes(data, size, qc)) return 0;
+
+    const std::vector<uint8_t> re = qc.pack_fc_bytes();
+    if (re.size() != size || (size && std::memcmp(re.data(), data, size) != 0)) {
+        std::fprintf(stderr, "FINDING: non-canonical V2 0x5051 encoding accepted (len in=%zu re-packed=%zu)\n", size, re.size());
+        __builtin_trap();
+    }
+
+    PqFinalizerPolicy ap = F.policy;
+    ap.generation = qc.active_policy_sigs.policy_generation;
+    PqFinalizerPolicy pp = F.pending_policy;
+    const PqFinalizerPolicy* pp_ptr = nullptr;
+    if (qc.pending_policy_sigs) {
+        pp.generation = qc.pending_policy_sigs->policy_generation;
+        pp_ptr = &pp;
+    }
+    const bool expected_strong = qc.active_policy_sigs.weak_indices.empty() &&
+                                 (!qc.pending_policy_sigs || qc.pending_policy_sigs->weak_indices.empty());
+    const bool ok = verify_pq_quorum_certificate_v2(ap, pp_ptr, qc, qc.savanna_qc_digest, qc.qc_block_num, expected_strong, 1U);
+    if (ok) {
+        auto check_sigs = [&](const PqPolicyQcSigsV2& ps, size_t sk_offset) {
+            for (size_t i = 0; i < ps.strong_indices.size(); ++i) {
+                RawMldsa65Sig expect{};
+                if (!sign_pq_qc_vote(F.sks[sk_offset + ps.strong_indices[i]], qc.savanna_qc_digest, true, expect) || expect != ps.strong_sigs[i]) {
+                    std::fprintf(stderr, "FINDING: forged/malleable V2 strong signature accepted\n");
+                    __builtin_trap();
+                }
+            }
+            for (size_t i = 0; i < ps.weak_indices.size(); ++i) {
+                RawMldsa65Sig expect{};
+                if (!sign_pq_qc_vote(F.sks[sk_offset + ps.weak_indices[i]], qc.savanna_qc_digest, false, expect) || expect != ps.weak_sigs[i]) {
+                    std::fprintf(stderr, "FINDING: forged/malleable V2 weak signature accepted\n");
+                    __builtin_trap();
+                }
+            }
+        };
+        check_sigs(qc.active_policy_sigs, 0U);
+        if (qc.pending_policy_sigs) {
+            check_sigs(*qc.pending_policy_sigs, 1U);
+        }
+    }
+    return 0;
+}
+
 #else
-#error "define FUZZ_TARGET_QC or FUZZ_TARGET_VERIFY"
+#error "define FUZZ_TARGET_QC, FUZZ_TARGET_QC_V2, or FUZZ_TARGET_VERIFY"
 #endif

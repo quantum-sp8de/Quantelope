@@ -158,6 +158,9 @@ bool aggregating_qc_sig_t::has_voted(size_t index) const {
 
 void aggregating_qc_sig_t::votes_t::reflector_init() {
    processed = std::vector<bit_processed>(bitset.size());
+   if (pq_sigs.size() < bitset.size()) {
+      pq_sigs.resize(bitset.size());
+   }
    for (size_t i = 0; i < bitset.size(); ++i) {
       if (bitset[i]) {
          processed[i].value.store(true, std::memory_order_relaxed);
@@ -171,10 +174,13 @@ bool aggregating_qc_sig_t::votes_t::has_voted(size_t index) const {
 }
 
 
-void aggregating_qc_sig_t::votes_t::add_vote(size_t index, const bls_signature& signature) {
+void aggregating_qc_sig_t::votes_t::add_vote(size_t index, const bls_signature& signature, std::span<const uint8_t> pq_sig) {
    processed[index].value.store(true, std::memory_order_relaxed);
    bitset.set(index);
    sig.aggregate(signature); // works even if _sig is default initialized (fp2::zero())
+   if (!pq_sig.empty() && index < pq_sigs.size()) {
+      pq_sigs[index].assign(pq_sig.begin(), pq_sig.end());
+   }
 }
 
 aggregating_qc_sig_t::aggregating_qc_sig_t()
@@ -190,9 +196,12 @@ aggregating_qc_sig_t::aggregating_qc_sig_t(size_t num_finalizers, uint64_t quoru
 }
 
 aggregating_qc_sig_t::aggregating_qc_sig_t(const finalizer_policy_ptr& finalizer_policy)
-   : aggregating_qc_sig_t(finalizer_policy->finalizers.size(),
-                          finalizer_policy->threshold,
-                          finalizer_policy->max_weak_sum_before_weak_final()) {
+   : _mtx(std::make_unique<std::mutex>())
+   , quorum(finalizer_policy->threshold)
+   , max_weak_sum_before_weak_final(finalizer_policy->max_weak_sum_before_weak_final())
+   , weak_votes(finalizer_policy->finalizers.size())
+   , strong_votes(finalizer_policy->finalizers.size())
+   , policy_generation(finalizer_policy->generation) {
 }
 
 bool aggregating_qc_sig_t::is_quorum_met() const {
@@ -208,8 +217,8 @@ vote_result_t aggregating_qc_sig_t::check_duplicate(size_t index) {
 }
 
 // called by add_vote, already protected by mutex
-vote_result_t aggregating_qc_sig_t::add_strong_vote(size_t index, const bls_signature& sig, uint64_t weight) {
-   strong_votes.add_vote(index, sig);
+vote_result_t aggregating_qc_sig_t::add_strong_vote(size_t index, const bls_signature& sig, uint64_t weight, std::span<const uint8_t> pq_sig) {
+   strong_votes.add_vote(index, sig, pq_sig);
    strong_sum += weight;
 
    switch (aggregating_state) {
@@ -236,8 +245,8 @@ vote_result_t aggregating_qc_sig_t::add_strong_vote(size_t index, const bls_sign
 }
 
 // called by add_vote, already protected by mutex
-vote_result_t aggregating_qc_sig_t::add_weak_vote(size_t index, const bls_signature& sig, uint64_t weight) {
-   weak_votes.add_vote(index, sig);
+vote_result_t aggregating_qc_sig_t::add_weak_vote(size_t index, const bls_signature& sig, uint64_t weight, std::span<const uint8_t> pq_sig) {
+   weak_votes.add_vote(index, sig, pq_sig);
    weak_sum += weight;
 
    switch (aggregating_state) {
@@ -270,15 +279,16 @@ vote_result_t aggregating_qc_sig_t::add_weak_vote(size_t index, const bls_signat
 // thread safe
 vote_result_t aggregating_qc_sig_t::add_vote(uint32_t connection_id, block_num_type block_num,
                                              bool strong, size_t index,
-                                             const bls_signature& sig, uint64_t weight) {
+                                             const bls_signature& sig, uint64_t weight,
+                                             std::span<const uint8_t> pq_sig) {
    std::unique_lock g(*_mtx);
    state_t pre_state = aggregating_state;
    vote_result_t s = check_duplicate(index);
    if (s == vote_result_t::success) {
       if (strong)
-         s = add_strong_vote(index, sig, weight);
+         s = add_strong_vote(index, sig, weight, pq_sig);
       else
-         s = add_weak_vote(index, sig, weight);
+         s = add_weak_vote(index, sig, weight, pq_sig);
    }
    state_t post_state = aggregating_state;
    g.unlock();
@@ -306,6 +316,43 @@ qc_sig_t aggregating_qc_sig_t::extract_qc_sig_from_aggregating() const {
    return qc_sig;
 }
 
+std::optional<quantelope::pqc::PqPolicyQcSigsV2>
+aggregating_qc_sig_t::extract_pq_policy_sigs_from_aggregating(const qc_sig_t& qc_sig) const {
+   quantelope::pqc::PqPolicyQcSigsV2 pq_pol;
+   pq_pol.policy_generation = policy_generation;
+
+   if (qc_sig.strong_votes) {
+      for (size_t i = 0; i < qc_sig.strong_votes->size(); ++i) {
+         if ((*qc_sig.strong_votes)[i]) {
+            if (i >= strong_votes.pq_sigs.size() || strong_votes.pq_sigs[i].size() != quantelope::pqc::MLDSA65_RAW_SIG_BYTES) {
+               return {};
+            }
+            pq_pol.strong_indices.push_back(static_cast<uint16_t>(i));
+            quantelope::pqc::RawMldsa65Sig s{};
+            std::memcpy(s.data(), strong_votes.pq_sigs[i].data(), quantelope::pqc::MLDSA65_RAW_SIG_BYTES);
+            pq_pol.strong_sigs.push_back(s);
+         }
+      }
+   }
+   if (qc_sig.weak_votes) {
+      for (size_t i = 0; i < qc_sig.weak_votes->size(); ++i) {
+         if ((*qc_sig.weak_votes)[i]) {
+            if (i >= weak_votes.pq_sigs.size() || weak_votes.pq_sigs[i].size() != quantelope::pqc::MLDSA65_RAW_SIG_BYTES) {
+               return {};
+            }
+            pq_pol.weak_indices.push_back(static_cast<uint16_t>(i));
+            quantelope::pqc::RawMldsa65Sig s{};
+            std::memcpy(s.data(), weak_votes.pq_sigs[i].data(), quantelope::pqc::MLDSA65_RAW_SIG_BYTES);
+            pq_pol.weak_sigs.push_back(s);
+         }
+      }
+   }
+   if (pq_pol.strong_indices.empty() && pq_pol.weak_indices.empty()) {
+      return {};
+   }
+   return pq_pol;
+}
+
 std::optional<qc_sig_t> aggregating_qc_sig_t::get_best_qc() const {
    std::lock_guard g(*_mtx);
    // if this does not have a valid QC, consider received_qc_sig only
@@ -331,11 +378,54 @@ std::optional<qc_sig_t> aggregating_qc_sig_t::get_best_qc() const {
    return std::optional{qc_sig_t{ std::move(qc_sig_from_agg) }};
 }
 
-bool aggregating_qc_sig_t::set_received_qc_sig(const qc_sig_t& qc) {
+std::optional<aggregating_qc_sig_t::best_dual_policy_qc_t> aggregating_qc_sig_t::get_best_dual_qc_sig() const {
+   std::lock_guard g(*_mtx);
+   auto make_received = [&]() -> best_dual_policy_qc_t {
+      best_dual_policy_qc_t res{*received_qc_sig, std::nullopt};
+      if (received_pq_policy_packed && !received_pq_policy_packed->empty()) {
+         quantelope::pqc::PqPolicyQcSigsV2 pq_pol;
+         if (quantelope::pqc::PqPolicyQcSigsV2::unpack_fc_bytes(
+                received_pq_policy_packed->data(), received_pq_policy_packed->size(), pq_pol)) {
+            res.pq_sigs = std::move(pq_pol);
+         }
+      }
+      return res;
+   };
+
+   if (!is_quorum_met_no_lock()) {
+      if (received_qc_sig) {
+         return make_received();
+      }
+      return {};
+   }
+
+   qc_sig_t qc_sig_from_agg = extract_qc_sig_from_aggregating();
+   std::optional<quantelope::pqc::PqPolicyQcSigsV2> agg_pq = extract_pq_policy_sigs_from_aggregating(qc_sig_from_agg);
+
+   if (!received_qc_sig) {
+      return best_dual_policy_qc_t{std::move(qc_sig_from_agg), std::move(agg_pq)};
+   }
+
+   if (received_qc_sig->is_strong() || qc_sig_from_agg.is_weak()) {
+      // If received_qc_sig lacks PQ signatures on an equal-strength tie and local aggregation has complete PQ signatures, prefer local aggregation
+      if (received_qc_sig->is_strong() == qc_sig_from_agg.is_strong() && !received_pq_policy_packed && agg_pq) {
+         return best_dual_policy_qc_t{std::move(qc_sig_from_agg), std::move(agg_pq)};
+      }
+      return make_received();
+   }
+   return best_dual_policy_qc_t{std::move(qc_sig_from_agg), std::move(agg_pq)};
+}
+
+bool aggregating_qc_sig_t::set_received_qc_sig(const qc_sig_t& qc, std::optional<std::vector<uint8_t>> pq_policy_packed) {
    std::lock_guard g(*_mtx);
    if (!received_qc_sig || (received_qc_sig->is_weak() && qc.is_strong())) {
       received_qc_sig = qc;
+      received_pq_policy_packed = std::move(pq_policy_packed);
       return true;
+   }
+   if (!received_pq_policy_packed && pq_policy_packed && received_qc_sig->is_strong() == qc.is_strong()) {
+      received_qc_sig = qc;
+      received_pq_policy_packed = std::move(pq_policy_packed);
    }
    return false;
 }
@@ -363,6 +453,37 @@ std::optional<qc_t> aggregating_qc_t::get_best_qc(block_num_type block_num) cons
 
    // no pending_policy_sig so only need active
    return std::optional<qc_t>{qc_t{block_num, std::move(*active_best_qc), {}}};
+}
+
+std::optional<aggregating_qc_t::dual_qc_t>
+aggregating_qc_t::get_best_dual_qc(block_num_type block_num, const digest_type& strong_digest) const {
+   auto active_best = active_policy_sig.get_best_dual_qc_sig();
+   if (!active_best)
+      return {};
+
+   std::optional<aggregating_qc_sig_t::best_dual_policy_qc_t> pending_best;
+   if (pending_policy_sig) {
+      pending_best = pending_policy_sig->get_best_dual_qc_sig();
+      if (!pending_best)
+         return {};
+   }
+
+   dual_qc_t res;
+   res.qc = qc_t{block_num, std::move(active_best->qc_sig),
+                 pending_best ? std::optional<qc_sig_t>{std::move(pending_best->qc_sig)} : std::nullopt};
+
+   if (active_best->pq_sigs && (!pending_best || pending_best->pq_sigs)) {
+      quantelope::pqc::PqQuorumCertExtensionV2 pq_v2;
+      pq_v2.version = 2U;
+      pq_v2.qc_block_num = block_num;
+      std::memcpy(pq_v2.savanna_qc_digest.data(), strong_digest.data(), 32U);
+      pq_v2.active_policy_sigs = std::move(*active_best->pq_sigs);
+      if (pending_best && pending_best->pq_sigs) {
+         pq_v2.pending_policy_sigs = std::move(*pending_best->pq_sigs);
+      }
+      res.pq_qc_packed = pq_v2.pack_fc_bytes();
+   }
+   return res;
 }
 
 // A dual finalizer votes on both active and pending finalizer policies.
@@ -410,14 +531,22 @@ void aggregating_qc_t::verify_qc(const qc_t& qc, const digest_type& strong_diges
    }
 }
 
-bool aggregating_qc_t::set_received_qc(const qc_t& qc) {
+bool aggregating_qc_t::set_received_qc(const qc_t& qc, const quantelope::pqc::PqQuorumCertExtensionV2* pq_qc) {
    // qc should have already been verified via verify_qc, this EOS_ASSERT should never fire
    EOS_ASSERT(!pending_policy_sig || qc.pending_policy_sig, invalid_qc_claim,
               "qc ${bn} expected to have a pending policy signature", ("bn", qc.block_num));
-   bool active_better = active_policy_sig.set_received_qc_sig(qc.active_policy_sig);
+   std::optional<std::vector<uint8_t>> active_pq_bytes;
+   std::optional<std::vector<uint8_t>> pending_pq_bytes;
+   if (pq_qc != nullptr) {
+      active_pq_bytes = pq_qc->active_policy_sigs.pack_fc_bytes();
+      if (pq_qc->pending_policy_sigs) {
+         pending_pq_bytes = pq_qc->pending_policy_sigs->pack_fc_bytes();
+      }
+   }
+   bool active_better = active_policy_sig.set_received_qc_sig(qc.active_policy_sig, std::move(active_pq_bytes));
    bool pending_better = false;
    if (pending_policy_sig) {
-      pending_better = pending_policy_sig->set_received_qc_sig(*qc.pending_policy_sig);
+      pending_better = pending_policy_sig->set_received_qc_sig(*qc.pending_policy_sig, std::move(pending_pq_bytes));
    }
    return active_better || pending_better;
 }
@@ -430,7 +559,8 @@ bool aggregating_qc_t::received_qc_is_strong() const {
 }
 
 aggregate_vote_result_t aggregating_qc_t::aggregate_vote(uint32_t connection_id, const vote_message& vote,
-                                                         const block_id_type& block_id, std::span<const uint8_t> finalizer_digest)
+                                                         const block_id_type& block_id, std::span<const uint8_t> finalizer_digest,
+                                                         const digest_type& strong_digest, bool require_pq_sig)
 {
    aggregate_vote_result_t r;
    block_num_type block_num = block_header::num_from_id(block_id);
@@ -443,6 +573,48 @@ aggregate_vote_result_t aggregating_qc_t::aggregate_vote(uint32_t connection_id,
          return vote_result_t::invalid_signature;
       }
       verified_sig = true;
+      return vote_result_t::success;
+   };
+
+   std::optional<quantelope::pqc::RawMldsa65Pk> verified_pq_pk;
+   std::span<const uint8_t> pq_sig_span{};
+   auto verify_pq_sig_for_auth = [&](const finalizer_authority& fin_auth) -> vote_result_t {
+      quantelope::pqc::RawMldsa65Pk fin_pq_pk{};
+      const bool has_pqpk = quantelope::pqc::parse_pqpk_from_description(fin_auth.description, fin_pq_pk);
+      if (require_pq_sig && !has_pqpk) {
+         fc_wlog(vote_logger, "connection - ${c} block_num: ${bn} finalizer ${k}.. missing pqpk in policy while PQ dual finality is active",
+                 ("c", connection_id)("bn", block_num)("k", vote.finalizer_key.to_string().substr(8,16)));
+         return vote_result_t::invalid_signature;
+      }
+      if (!vote.pq_sig) {
+         if (require_pq_sig) {
+            fc_wlog(vote_logger, "connection - ${c} block_num: ${bn} missing pq_sig from finalizer ${k}.. while PQ dual finality is active",
+                    ("c", connection_id)("bn", block_num)("k", vote.finalizer_key.to_string().substr(8,16)));
+            return vote_result_t::invalid_signature;
+         }
+         return vote_result_t::success;
+      }
+      if (vote.pq_sig->size() != quantelope::pqc::MLDSA65_RAW_SIG_BYTES) {
+         fc_wlog(vote_logger, "connection - ${c} block_num: ${bn} malformed pq_sig length ${len} from ${k}..",
+                 ("c", connection_id)("bn", block_num)("len", vote.pq_sig->size())("k", vote.finalizer_key.to_string().substr(8,16)));
+         return vote_result_t::invalid_signature;
+      }
+      if (!has_pqpk) {
+         return vote_result_t::success; // Pre-activation vote carrying pq_sig against legacy description without pqpk:
+      }
+      if (!verified_pq_pk || *verified_pq_pk != fin_pq_pk) {
+         quantelope::pqc::Bytes32 qc_dig{};
+         std::memcpy(qc_dig.data(), strong_digest.data(), 32U);
+         quantelope::pqc::RawMldsa65Sig raw_pq_sig{};
+         std::memcpy(raw_pq_sig.data(), vote.pq_sig->data(), quantelope::pqc::MLDSA65_RAW_SIG_BYTES);
+         if (!quantelope::pqc::verify_pq_qc_single_vote(fin_pq_pk, qc_dig, vote.strong, raw_pq_sig)) {
+            fc_wlog(vote_logger, "connection - ${c} block_num: ${bn} invalid ML-DSA-65 vote signature from ${k}.. strong=${sv}",
+                    ("c", connection_id)("bn", block_num)("k", vote.finalizer_key.to_string().substr(8,16))("sv", vote.strong));
+            return vote_result_t::invalid_signature;
+         }
+         verified_pq_pk = fin_pq_pk;
+      }
+      pq_sig_span = std::span<const uint8_t>(*vote.pq_sig);
       return vote_result_t::success;
    };
 
@@ -460,11 +632,14 @@ aggregate_vote_result_t aggregating_qc_t::aggregate_vote(uint32_t connection_id,
          }
          if (vote_result_t vs = verify_sig(); vs != vote_result_t::success)
             return vs;
+         if (vote_result_t ps = verify_pq_sig_for_auth(*itr); ps != vote_result_t::success)
+            return ps;
          s = agg_qc_sig.add_vote(connection_id, block_num,
                                  vote.strong,
                                  index,
                                  vote.sig,
-                                 finalizers[index].weight);
+                                 finalizers[index].weight,
+                                 pq_sig_span);
 
       }
       return s;

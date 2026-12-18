@@ -46,9 +46,11 @@ class vote_processor_t {
    >;
 
    using fetch_block_func_t = std::function<block_state_ptr(const block_id_type&)>;
+   using is_pq_dual_func_t  = std::function<bool(const block_state_ptr&)>;
 
    vote_signal_t&               vote_signal;
    fetch_block_func_t           fetch_block_func;
+   is_pq_dual_func_t            is_pq_dual_func;
 
    std::mutex                   mtx;
    vote_index_type              index;
@@ -121,7 +123,8 @@ private:
          auto bsp = get_block(v.msg->block_id, g);
          // g is unlocked
          if (bsp) {
-            aggregate_vote_result_t r = bsp->aggregate_vote(v.connection_id, *v.msg);
+            const bool req_pq = is_pq_dual_func ? is_pq_dual_func(bsp) : false;
+            aggregate_vote_result_t r = bsp->aggregate_vote(v.connection_id, *v.msg, req_pq);
             emit(v.connection_id, r.result, v.msg, r.active_authority, r.pending_authority);
 
             g.lock();
@@ -159,9 +162,10 @@ private:
    }
 
 public:
-   explicit vote_processor_t(vote_signal_t& vote_signal, fetch_block_func_t&& get_block)
+   explicit vote_processor_t(vote_signal_t& vote_signal, fetch_block_func_t&& get_block, is_pq_dual_func_t&& is_pq_dual = {})
       : vote_signal(vote_signal)
       , fetch_block_func(get_block)
+      , is_pq_dual_func(std::move(is_pq_dual))
    {
       assert(get_block);
    }
@@ -242,7 +246,8 @@ public:
                g.lock();
                queue_for_later(connection_id, msg);
             } else {
-               aggregate_vote_result_t r = bsp->aggregate_vote(connection_id, *msg);
+               const bool req_pq = is_pq_dual_func ? is_pq_dual_func(bsp) : false;
+               aggregate_vote_result_t r = bsp->aggregate_vote(connection_id, *msg, req_pq);
                emit(connection_id, r.result, msg, r.active_authority, r.pending_authority);
 
                g.lock();

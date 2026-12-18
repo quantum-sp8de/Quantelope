@@ -7,8 +7,6 @@
 
 #include <fc/crypto/bls_utils.hpp>
 #include <quantelope/pqc_core.hpp>
-#include <cstdlib>
-#include <fstream>
 
 namespace eosio::chain {
 
@@ -106,7 +104,8 @@ block_state::block_state(const block_header_state&                bhs,
                          const std::optional<qc_t>&               qc,
                          const signer_callback_type&              signer,
                          const block_signing_authority&           valid_block_signing_authority,
-                         const digest_type&                       action_mroot)
+                         const digest_type&                       action_mroot,
+                         const std::optional<std::vector<uint8_t>>& pq_qc_packed)
    : block_header_state(bhs)
    , block()
    , strong_digest(compute_finality_digest())
@@ -125,100 +124,15 @@ block_state::block_state(const block_header_state&                bhs,
       emplace_extension(new_block->block_extensions,
                         quorum_certificate_extension::extension_id(), fc::raw::pack( *qc ));
 
-      // Quantelope Dual-Locked 1.0s Savanna Finality (0x5051 ML-DSA-65 Quorum Certificate assembly).
-      // Reads sealed 0600 binary 32B-per-finalizer seed vault from QUANTELOPE_PQ_FINALIZER_KEYFILE (HR-01).
-      if (const char* keyfile_env = std::getenv("QUANTELOPE_PQ_FINALIZER_KEYFILE"); keyfile_env && *keyfile_env) {
-         const finalizer_policies_t policies = get_finalizer_policies(qc->block_num);
-         if (policies.active_finalizer_policy && !policies.active_finalizer_policy->finalizers.empty()) {
-            struct local_pq_fin_key {
-               quantelope::pqc::RawMldsa65Pk pk{};
-               quantelope::pqc::RawMldsa65Sk sk{};
-            };
-            std::vector<local_pq_fin_key> local_keys;
-            {
-               std::ifstream ifs(keyfile_env, std::ios::binary);
-               quantelope::pqc::Bytes32 seed{};
-               while (ifs.read(reinterpret_cast<char*>(seed.data()), 32)) {
-                  local_pq_fin_key entry{};
-                  quantelope::pqc::PubKeyCommit33 com{};
-                  if (quantelope::pqc::generate_keypair_from_seed(seed, entry.pk, entry.sk, com)) {
-                     local_keys.push_back(entry);
-                  }
-               }
-               std::memset(seed.data(), 0, seed.size());
-            }
-
-            auto parse_pqpk = [](std::string_view desc, quantelope::pqc::RawMldsa65Pk& out_pk) -> bool {
-               constexpr std::string_view tag = "pqpk:";
-               const auto pos = desc.find(tag);
-               if (pos == std::string_view::npos) return false;
-               const auto hs = pos + tag.size();
-               if (desc.size() < hs + quantelope::pqc::MLDSA65_RAW_PK_BYTES * 2U) return false;
-               auto nib = [](char c) -> int {
-                  if (c >= '0' && c <= '9') return c - '0';
-                  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-                  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-                  return -1;
-               };
-               for (size_t i = 0; i < quantelope::pqc::MLDSA65_RAW_PK_BYTES; ++i) {
-                  const int hi = nib(desc[hs + 2U * i]);
-                  const int lo = nib(desc[hs + 2U * i + 1U]);
-                  if (hi < 0 || lo < 0) return false;
-                  out_pk[i] = static_cast<uint8_t>((hi << 4) | lo);
-               }
-               return true;
-            };
-
-            quantelope::pqc::Bytes32 qc_dig{};
-            std::memcpy(qc_dig.data(), policies.finality_digest.data(), 32U);
-
-            quantelope::pqc::PqQuorumCertExtensionV1 pq_qc{};
-            pq_qc.version = 1U;
-            pq_qc.policy_generation = policies.active_finalizer_policy->generation;
-            pq_qc.qc_block_num = qc->block_num;
-            pq_qc.is_strong_qc = qc->is_strong();
-            pq_qc.savanna_qc_digest = qc_dig;
-
-            uint64_t total_w = 0ULL;
-            uint64_t signed_w = 0ULL;
-            for (const auto& f : policies.active_finalizer_policy->finalizers) total_w += f.weight;
-            const uint64_t need_w = std::max<uint64_t>(
-               policies.active_finalizer_policy->threshold,
-               (2ULL * total_w) / 3ULL + 1ULL
-            );
-
-            for (size_t idx = 0; idx < policies.active_finalizer_policy->finalizers.size(); ++idx) {
-               quantelope::pqc::RawMldsa65Pk fin_pk{};
-               if (!parse_pqpk(policies.active_finalizer_policy->finalizers[idx].description, fin_pk)) continue;
-               for (const auto& lk : local_keys) {
-                  if (lk.pk == fin_pk) {
-                     quantelope::pqc::RawMldsa65Sig vsig{};
-                     if (quantelope::pqc::sign_pq_qc_vote(lk.sk, qc_dig, qc->is_strong(), vsig)) {
-                        pq_qc.signer_indices.push_back(static_cast<uint16_t>(idx));
-                        pq_qc.signatures.push_back(vsig);
-                        signed_w += policies.active_finalizer_policy->finalizers[idx].weight;
-                     }
-                     break;
-                  }
-               }
-            }
-
-            for (auto& lk : local_keys) {
-               std::memset(lk.sk.data(), 0, lk.sk.size());
-            }
-
-            if (signed_w >= need_w && !pq_qc.signatures.empty()) {
-               const auto packed_vec = pq_qc.pack_fc_bytes();
-               pq_quorum_certificate_extension ext_obj;
-               ext_obj.pq_qc_packed.assign(
-                  reinterpret_cast<const char*>(packed_vec.data()),
-                  reinterpret_cast<const char*>(packed_vec.data()) + packed_vec.size()
-               );
-               emplace_extension(new_block->block_extensions,
-                                 pq_quorum_certificate_extension::extension_id(),
-                                 fc::raw::pack(ext_obj));
-            }
-         }
+      if (pq_qc_packed && !pq_qc_packed->empty()) {
+         pq_quorum_certificate_extension ext_obj;
+         ext_obj.pq_qc_packed.assign(
+            reinterpret_cast<const char*>(pq_qc_packed->data()),
+            reinterpret_cast<const char*>(pq_qc_packed->data()) + pq_qc_packed->size()
+         );
+         emplace_extension(new_block->block_extensions,
+                           pq_quorum_certificate_extension::extension_id(),
+                           fc::raw::pack(ext_obj));
       }
    }
 
@@ -354,9 +268,9 @@ void block_state::set_trxs_metas( deque<transaction_metadata_ptr>&& trxs_metas, 
 }
 
 // Called from vote threads
-aggregate_vote_result_t block_state::aggregate_vote(uint32_t connection_id, const vote_message& vote) {
+aggregate_vote_result_t block_state::aggregate_vote(uint32_t connection_id, const vote_message& vote, bool require_pq_sig) {
    auto finalizer_digest = vote.strong ? strong_digest.to_uint8_span() : std::span<const uint8_t>(weak_digest);
-   return aggregating_qc.aggregate_vote(connection_id, vote, block_id, finalizer_digest);
+   return aggregating_qc.aggregate_vote(connection_id, vote, block_id, finalizer_digest, strong_digest, require_pq_sig);
 }
 
 // Only used for testing

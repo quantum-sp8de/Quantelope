@@ -138,6 +138,7 @@ bool read_varuint32(const uint8_t* data, size_t len, size_t& pos, uint32_t& out)
         const uint8_t b = data[pos++];
         val |= static_cast<uint64_t>(b & 0x7FU) << shift;
         if ((b & 0x80U) == 0U) {
+            if (shift > 0U && b == 0U) return false; // Reject overlong non-canonical varuint32
             if (val > 0xFFFFFFFFULL) return false;
             out = static_cast<uint32_t>(val);
             return true;
@@ -554,6 +555,131 @@ bool PqQuorumCertExtensionV1::unpack_fc_bytes(const uint8_t* data, size_t len, P
     return true;
 }
 
+void PqPolicyQcSigsV2::append_fc_bytes(std::vector<uint8_t>& buf) const {
+    append_le64(buf, policy_generation);
+    append_varuint32(buf, static_cast<uint32_t>(strong_indices.size()));
+    for (uint16_t idx : strong_indices) {
+        buf.push_back(static_cast<uint8_t>(idx & 0xFFU));
+        buf.push_back(static_cast<uint8_t>((idx >> 8U) & 0xFFU));
+    }
+    append_varuint32(buf, static_cast<uint32_t>(strong_sigs.size()));
+    for (const auto& s : strong_sigs) {
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+    append_varuint32(buf, static_cast<uint32_t>(weak_indices.size()));
+    for (uint16_t idx : weak_indices) {
+        buf.push_back(static_cast<uint8_t>(idx & 0xFFU));
+        buf.push_back(static_cast<uint8_t>((idx >> 8U) & 0xFFU));
+    }
+    append_varuint32(buf, static_cast<uint32_t>(weak_sigs.size()));
+    for (const auto& s : weak_sigs) {
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+}
+
+bool PqPolicyQcSigsV2::read_fc_bytes(const uint8_t* data, size_t len, size_t& pos, PqPolicyQcSigsV2& out) {
+    out = PqPolicyQcSigsV2{};
+    if (!read_le64(data, len, pos, out.policy_generation)) return false;
+
+    uint32_t n_strong = 0U;
+    if (!read_varuint32(data, len, pos, n_strong) || n_strong > 256U) return false;
+    if (pos + static_cast<size_t>(n_strong) * 2U > len) return false;
+    out.strong_indices.resize(n_strong);
+    for (uint32_t i = 0U; i < n_strong; ++i) {
+        out.strong_indices[i] = static_cast<uint16_t>(data[pos])
+                              | static_cast<uint16_t>(static_cast<uint16_t>(data[pos + 1U]) << 8U);
+        pos += 2U;
+        if (i > 0U && out.strong_indices[i] <= out.strong_indices[i - 1U]) return false;
+    }
+
+    uint32_t n_strong_sigs = 0U;
+    if (!read_varuint32(data, len, pos, n_strong_sigs) || n_strong_sigs != n_strong) return false;
+    if (pos + static_cast<size_t>(n_strong_sigs) * MLDSA65_RAW_SIG_BYTES > len) return false;
+    out.strong_sigs.resize(n_strong_sigs);
+    for (uint32_t i = 0U; i < n_strong_sigs; ++i) {
+        std::memcpy(out.strong_sigs[i].data(), data + pos, MLDSA65_RAW_SIG_BYTES);
+        pos += MLDSA65_RAW_SIG_BYTES;
+    }
+
+    uint32_t n_weak = 0U;
+    if (!read_varuint32(data, len, pos, n_weak) || n_weak > 256U) return false;
+    if (pos + static_cast<size_t>(n_weak) * 2U > len) return false;
+    out.weak_indices.resize(n_weak);
+    for (uint32_t i = 0U; i < n_weak; ++i) {
+        out.weak_indices[i] = static_cast<uint16_t>(data[pos])
+                            | static_cast<uint16_t>(static_cast<uint16_t>(data[pos + 1U]) << 8U);
+        pos += 2U;
+        if (i > 0U && out.weak_indices[i] <= out.weak_indices[i - 1U]) return false;
+    }
+
+    uint32_t n_weak_sigs = 0U;
+    if (!read_varuint32(data, len, pos, n_weak_sigs) || n_weak_sigs != n_weak) return false;
+    if (pos + static_cast<size_t>(n_weak_sigs) * MLDSA65_RAW_SIG_BYTES > len) return false;
+    out.weak_sigs.resize(n_weak_sigs);
+    for (uint32_t i = 0U; i < n_weak_sigs; ++i) {
+        std::memcpy(out.weak_sigs[i].data(), data + pos, MLDSA65_RAW_SIG_BYTES);
+        pos += MLDSA65_RAW_SIG_BYTES;
+    }
+
+    if (n_strong == 0U && n_weak == 0U) return false;
+    size_t a = 0U, b = 0U;
+    while (a < out.strong_indices.size() && b < out.weak_indices.size()) {
+        if (out.strong_indices[a] == out.weak_indices[b]) return false;
+        if (out.strong_indices[a] < out.weak_indices[b]) ++a;
+        else ++b;
+    }
+    return true;
+}
+
+std::vector<uint8_t> PqPolicyQcSigsV2::pack_fc_bytes() const {
+    std::vector<uint8_t> buf;
+    buf.reserve(32U + (strong_indices.size() + weak_indices.size()) * (2U + MLDSA65_RAW_SIG_BYTES));
+    append_fc_bytes(buf);
+    return buf;
+}
+
+bool PqPolicyQcSigsV2::unpack_fc_bytes(const uint8_t* data, size_t len, PqPolicyQcSigsV2& out) {
+    size_t pos = 0U;
+    if (!read_fc_bytes(data, len, pos, out)) return false;
+    return pos == len;
+}
+
+std::vector<uint8_t> PqQuorumCertExtensionV2::pack_fc_bytes() const {
+    std::vector<uint8_t> buf;
+    buf.reserve(96U + (active_policy_sigs.strong_sigs.size() + active_policy_sigs.weak_sigs.size()) * MLDSA65_RAW_SIG_BYTES);
+    buf.push_back(version);
+    append_le32(buf, qc_block_num);
+    buf.insert(buf.end(), savanna_qc_digest.begin(), savanna_qc_digest.end());
+    active_policy_sigs.append_fc_bytes(buf);
+    buf.push_back(pending_policy_sigs.has_value() ? 1U : 0U);
+    if (pending_policy_sigs.has_value()) {
+        pending_policy_sigs->append_fc_bytes(buf);
+    }
+    return buf;
+}
+
+bool PqQuorumCertExtensionV2::unpack_fc_bytes(const uint8_t* data, size_t len, PqQuorumCertExtensionV2& out) {
+    out = PqQuorumCertExtensionV2{};
+    if (data == nullptr || len < 38U) return false;
+    size_t pos = 0U;
+    out.version = data[pos++];
+    if (out.version != 2U) return false;
+    if (!read_le32(data, len, pos, out.qc_block_num)) return false;
+    if (pos + 32U > len) return false;
+    std::memcpy(out.savanna_qc_digest.data(), data + pos, 32U);
+    pos += 32U;
+    if (!PqPolicyQcSigsV2::read_fc_bytes(data, len, pos, out.active_policy_sigs)) return false;
+    if (pos >= len) return false;
+    const uint8_t has_pend = data[pos++];
+    if (has_pend > 1U) return false;
+    if (has_pend == 1U) {
+        PqPolicyQcSigsV2 pend;
+        if (!PqPolicyQcSigsV2::read_fc_bytes(data, len, pos, pend)) return false;
+        out.pending_policy_sigs = std::move(pend);
+    }
+    return pos == len;
+}
+
 Bytes32 compute_pq_finalizer_pop_digest(
     uint64_t            finalizer_name_u64,
     const RawMldsa65Pk& pubkey_1952b
@@ -621,6 +747,23 @@ bool sign_pq_qc_vote(
     ) == 1;
 }
 
+bool verify_pq_qc_single_vote(
+    const RawMldsa65Pk&  pk_1952b,
+    const Bytes32&       savanna_qc_digest_32b,
+    bool                 is_strong,
+    const RawMldsa65Sig& vote_sig_3309b
+) noexcept {
+    const Bytes32 vote_msg = derive_qc_vote_msg(savanna_qc_digest_32b, is_strong);
+    return sp8de_mldsa65_verify(
+        pk_1952b.data(),
+        vote_msg.data(),
+        32U,
+        reinterpret_cast<const uint8_t*>(QC_VOTE_CTX),
+        sizeof(QC_VOTE_CTX) - 1U,
+        vote_sig_3309b.data()
+    ) == 1;
+}
+
 bool verify_pq_quorum_certificate(
     const PqFinalizerPolicy&       policy,
     const PqQuorumCertExtensionV1& pq_qc,
@@ -637,13 +780,16 @@ bool verify_pq_quorum_certificate(
     if (pq_qc.savanna_qc_digest != expected_savanna_qc_digest_32b) return false;
     if (pq_qc.signer_indices.empty() || pq_qc.signer_indices.size() != pq_qc.signatures.size()) return false;
 
-    // Validate canonical BFT supermajority floor >= (2 * total_weight) / 3 + 1
+    // Validate canonical BFT supermajority floor >= ceil((2 * total_weight) / 3)
     __uint128_t total_policy_weight = 0;
     for (const auto& fin : policy.finalizers) {
         if (fin.weight == 0ULL) return false;
         total_policy_weight += fin.weight;
     }
-    const __uint128_t min_bft_quorum = (2U * total_policy_weight) / 3U + 1U;
+    const __uint128_t min_bft_quorum = (2U * total_policy_weight + 2U) / 3U;
+    if (total_policy_weight >= 2U && static_cast<__uint128_t>(policy.quorum_threshold) <= total_policy_weight / 2U) {
+        return false;
+    }
     if (static_cast<__uint128_t>(policy.quorum_threshold) < min_bft_quorum) return false;
 
     __uint128_t verified_weight = 0;
@@ -702,6 +848,149 @@ bool verify_pq_quorum_certificate(
         }
         for (auto& th : pool) th.join();
     }
+    return all_valid.load(std::memory_order_relaxed);
+}
+
+bool verify_pq_quorum_certificate_v2(
+    const PqFinalizerPolicy&       active_policy,
+    const PqFinalizerPolicy*       pending_policy,
+    const PqQuorumCertExtensionV2& pq_qc,
+    const Bytes32&                 expected_savanna_qc_digest_32b,
+    uint32_t                       expected_qc_block_num,
+    bool                           expected_is_strong,
+    unsigned                       worker_threads
+) {
+    if (pq_qc.version != 2U) return false;
+    if (pq_qc.qc_block_num != expected_qc_block_num) return false;
+    if (pq_qc.savanna_qc_digest != expected_savanna_qc_digest_32b) return false;
+    if (pending_policy != nullptr && !pq_qc.pending_policy_sigs.has_value()) return false;
+    if (pending_policy == nullptr && pq_qc.pending_policy_sigs.has_value()) return false;
+
+    const bool active_has_weak = !pq_qc.active_policy_sigs.weak_indices.empty();
+    const bool pend_has_weak   = pq_qc.pending_policy_sigs && !pq_qc.pending_policy_sigs->weak_indices.empty();
+    const bool pq_is_strong    = (!active_has_weak) && (!pend_has_weak);
+    if (pq_is_strong != expected_is_strong) return false;
+
+    struct SigVerifyItem {
+        const uint8_t* pk;
+        const uint8_t* sig;
+        bool           is_strong;
+    };
+    std::vector<SigVerifyItem> jobs;
+
+    auto validate_policy_part = [&](const PqFinalizerPolicy& pol, const PqPolicyQcSigsV2& sigs) -> bool {
+        if (pol.finalizers.empty() || pol.quorum_threshold == 0ULL) return false;
+        if (sigs.policy_generation != pol.generation) return false;
+        if (sigs.strong_indices.size() != sigs.strong_sigs.size()) return false;
+        if (sigs.weak_indices.size() != sigs.weak_sigs.size()) return false;
+        if (sigs.strong_indices.empty() && sigs.weak_indices.empty()) return false;
+
+        __uint128_t total_w = 0;
+        for (const auto& f : pol.finalizers) {
+            if (f.weight == 0ULL) return false;
+            total_w += f.weight;
+        }
+        const __uint128_t min_bft = (2U * total_w + 2U) / 3U;
+        if (total_w >= 2U && static_cast<__uint128_t>(pol.quorum_threshold) <= total_w / 2U) return false;
+        if (static_cast<__uint128_t>(pol.quorum_threshold) < min_bft) return false;
+
+        __uint128_t strong_w = 0;
+        __uint128_t weak_w = 0;
+        for (size_t i = 0U; i < sigs.strong_indices.size(); ++i) {
+            const uint16_t idx = sigs.strong_indices[i];
+            if (idx >= pol.finalizers.size()) return false;
+            if (i > 0U && idx <= sigs.strong_indices[i - 1U]) return false;
+            strong_w += pol.finalizers[idx].weight;
+            jobs.push_back(SigVerifyItem{pol.finalizers[idx].pubkey_1952b.data(), sigs.strong_sigs[i].data(), true});
+        }
+        for (size_t i = 0U; i < sigs.weak_indices.size(); ++i) {
+            const uint16_t idx = sigs.weak_indices[i];
+            if (idx >= pol.finalizers.size()) return false;
+            if (i > 0U && idx <= sigs.weak_indices[i - 1U]) return false;
+            weak_w += pol.finalizers[idx].weight;
+            jobs.push_back(SigVerifyItem{pol.finalizers[idx].pubkey_1952b.data(), sigs.weak_sigs[i].data(), false});
+        }
+        size_t a = 0U, b = 0U;
+        while (a < sigs.strong_indices.size() && b < sigs.weak_indices.size()) {
+            if (sigs.strong_indices[a] == sigs.weak_indices[b]) return false;
+            if (sigs.strong_indices[a] < sigs.weak_indices[b]) ++a;
+            else ++b;
+        }
+        if (sigs.weak_indices.empty()) {
+            return strong_w >= static_cast<__uint128_t>(pol.quorum_threshold);
+        }
+        return (strong_w + weak_w) >= static_cast<__uint128_t>(pol.quorum_threshold);
+    };
+
+    if (!validate_policy_part(active_policy, pq_qc.active_policy_sigs)) return false;
+    if (pending_policy != nullptr) {
+        if (!validate_policy_part(*pending_policy, *pq_qc.pending_policy_sigs)) return false;
+
+        auto vote_state_at = [](const PqPolicyQcSigsV2& sigs, uint16_t idx) -> int {
+            if (std::binary_search(sigs.strong_indices.begin(), sigs.strong_indices.end(), idx)) return 2;
+            if (std::binary_search(sigs.weak_indices.begin(), sigs.weak_indices.end(), idx)) return 1;
+            return 0;
+        };
+        for (uint16_t ai = 0U; ai < active_policy.finalizers.size(); ++ai) {
+            for (uint16_t pi = 0U; pi < pending_policy->finalizers.size(); ++pi) {
+                if (active_policy.finalizers[ai].pubkey_1952b == pending_policy->finalizers[pi].pubkey_1952b) {
+                    if (vote_state_at(pq_qc.active_policy_sigs, ai) != vote_state_at(*pq_qc.pending_policy_sigs, pi)) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const Bytes32 strong_msg = derive_qc_vote_msg(expected_savanna_qc_digest_32b, true);
+    const Bytes32 weak_msg   = derive_qc_vote_msg(expected_savanna_qc_digest_32b, false);
+    const size_t n = jobs.size();
+    unsigned hw = worker_threads != 0U ? worker_threads : std::thread::hardware_concurrency();
+    if (hw == 0U) hw = 4U;
+    const unsigned n_threads = static_cast<unsigned>(std::min<size_t>(hw, n));
+
+    std::atomic<bool> all_valid{true};
+    if (n_threads <= 1U) {
+        for (const auto& j : jobs) {
+            const Bytes32& msg = j.is_strong ? strong_msg : weak_msg;
+            if (sp8de_mldsa65_verify(
+                    j.pk,
+                    msg.data(),
+                    32U,
+                    reinterpret_cast<const uint8_t*>(QC_VOTE_CTX),
+                    sizeof(QC_VOTE_CTX) - 1U,
+                    j.sig) != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::atomic<size_t> cursor{0U};
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    for (unsigned t = 0U; t < n_threads; ++t) {
+        pool.emplace_back([&]() {
+            while (all_valid.load(std::memory_order_relaxed)) {
+                const size_t i = cursor.fetch_add(1U, std::memory_order_relaxed);
+                if (i >= n) break;
+                const auto& j = jobs[i];
+                const Bytes32& msg = j.is_strong ? strong_msg : weak_msg;
+                if (sp8de_mldsa65_verify(
+                        j.pk,
+                        msg.data(),
+                        32U,
+                        reinterpret_cast<const uint8_t*>(QC_VOTE_CTX),
+                        sizeof(QC_VOTE_CTX) - 1U,
+                        j.sig) != 1) {
+                    all_valid.store(false, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
     return all_valid.load(std::memory_order_relaxed);
 }
 
@@ -841,6 +1130,38 @@ int32_t quantelope_mldsa65_verify_qc_vote(
     return rc == 1 ? 0 : -2;
 }
 
+int32_t quantelope_mldsa65_prove_pop(
+    uint64_t       finalizer_name_u64,
+    const uint8_t* pk_1952b,
+    const uint8_t* sk_4032b,
+    uint8_t*       out_pop_sig_3309b
+) {
+    if (!pk_1952b || !sk_4032b || !out_pop_sig_3309b) return -1;
+    quantelope::pqc::RawMldsa65Pk pk{};
+    quantelope::pqc::RawMldsa65Sk sk{};
+    quantelope::pqc::RawMldsa65Sig sig{};
+    std::memcpy(pk.data(), pk_1952b, pk.size());
+    std::memcpy(sk.data(), sk_4032b, sk.size());
+    const bool ok = quantelope::pqc::prove_pq_finalizer_pop(finalizer_name_u64, pk, sk, sig);
+    sp8de::enclave::secure_zero(sk.data(), sk.size());
+    if (!ok) return -2;
+    std::memcpy(out_pop_sig_3309b, sig.data(), sig.size());
+    return 0;
+}
+
+int32_t quantelope_mldsa65_verify_pop(
+    uint64_t       finalizer_name_u64,
+    const uint8_t* pk_1952b,
+    const uint8_t* pop_sig_3309b
+) {
+    if (!pk_1952b || !pop_sig_3309b) return -1;
+    quantelope::pqc::RawMldsa65Pk pk{};
+    quantelope::pqc::RawMldsa65Sig sig{};
+    std::memcpy(pk.data(), pk_1952b, pk.size());
+    std::memcpy(sig.data(), pop_sig_3309b, sig.size());
+    return quantelope::pqc::verify_pq_finalizer_pop(finalizer_name_u64, pk, sig) ? 0 : -2;
+}
+
 int32_t quantelope_compute_pubkey_commitment(
     const uint8_t* pk_1952b,
     uint8_t*       out_commit_33b
@@ -961,6 +1282,72 @@ int32_t quantelope_verify_pq_qc_packed(
     std::memcpy(exp_dig.data(), expected_savanna_qc_digest_32b, 32U);
     const bool ok = quantelope::pqc::verify_pq_quorum_certificate(
         policy, pq_qc, exp_dig, expected_qc_block_num, expected_is_strong != 0U, worker_threads
+    );
+    return ok ? 0 : -3;
+}
+
+int32_t quantelope_verify_pq_qc_v2(
+    uint64_t        active_generation,
+    uint64_t        active_threshold,
+    size_t          active_count,
+    const uint64_t* active_weights_arr,
+    const uint8_t*  active_pubkeys_flat_1952b,
+    uint64_t        pending_generation,
+    uint64_t        pending_threshold,
+    size_t          pending_count,
+    const uint64_t* pending_weights_arr,
+    const uint8_t*  pending_pubkeys_flat_1952b,
+    const uint8_t*  pq_qc_packed,
+    size_t          pq_qc_packed_len,
+    const uint8_t*  expected_savanna_qc_digest_32b,
+    uint32_t        expected_qc_block_num,
+    uint8_t         expected_is_strong,
+    uint32_t        worker_threads
+) {
+    if (!active_weights_arr || !active_pubkeys_flat_1952b || !pq_qc_packed || !expected_savanna_qc_digest_32b || active_count == 0U) {
+        return -1;
+    }
+    if (pending_count > 0U && (!pending_weights_arr || !pending_pubkeys_flat_1952b)) {
+        return -1;
+    }
+
+    auto build_pol = [](uint64_t gen, uint64_t thresh, size_t cnt, const uint64_t* w, const uint8_t* pks) {
+        quantelope::pqc::PqFinalizerPolicy pol;
+        pol.generation = gen;
+        pol.quorum_threshold = thresh;
+        pol.finalizers.resize(cnt);
+        for (size_t i = 0U; i < cnt; ++i) {
+            pol.finalizers[i].finalizer_name_u64 = static_cast<uint64_t>(i + 1U);
+            pol.finalizers[i].weight = w[i];
+            std::memcpy(
+                pol.finalizers[i].pubkey_1952b.data(),
+                pks + i * quantelope::pqc::MLDSA65_RAW_PK_BYTES,
+                quantelope::pqc::MLDSA65_RAW_PK_BYTES
+            );
+        }
+        return pol;
+    };
+
+    const quantelope::pqc::PqFinalizerPolicy active_pol = build_pol(
+        active_generation, active_threshold, active_count, active_weights_arr, active_pubkeys_flat_1952b
+    );
+    quantelope::pqc::PqFinalizerPolicy pending_pol;
+    const quantelope::pqc::PqFinalizerPolicy* pending_ptr = nullptr;
+    if (pending_count > 0U) {
+        pending_pol = build_pol(
+            pending_generation, pending_threshold, pending_count, pending_weights_arr, pending_pubkeys_flat_1952b
+        );
+        pending_ptr = &pending_pol;
+    }
+
+    quantelope::pqc::PqQuorumCertExtensionV2 pq_qc;
+    if (!quantelope::pqc::PqQuorumCertExtensionV2::unpack_fc_bytes(pq_qc_packed, pq_qc_packed_len, pq_qc)) {
+        return -2;
+    }
+    quantelope::pqc::Bytes32 exp_dig{};
+    std::memcpy(exp_dig.data(), expected_savanna_qc_digest_32b, 32U);
+    const bool ok = quantelope::pqc::verify_pq_quorum_certificate_v2(
+        active_pol, pending_ptr, pq_qc, exp_dig, expected_qc_block_num, expected_is_strong != 0U, worker_threads
     );
     return ok ? 0 : -3;
 }

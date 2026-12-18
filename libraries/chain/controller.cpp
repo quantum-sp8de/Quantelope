@@ -4283,11 +4283,6 @@ struct controller_impl {
       return {};
    }
 
-   // This verifies BLS signatures and is expensive.
-   void verify_qc( const block_state& prev, const qc_t& qc ) {
-      prev.verify_qc(qc);
-   }
-
    // Fail-closed Quantelope Dual-Locked 1.0 s Savanna Finality verification (BLS12-381 AND ML-DSA-65 0x5051 V2).
    // Zero soft-fallbacks: once QUANTELOPE_PQC_DUAL_FINALITY (500002) is active, any block making a new QC
    // claim MUST carry a valid >= (2 * total_weight)/3 + 1 ML-DSA-65 V2 quorum certificate over active + optional pending policies.

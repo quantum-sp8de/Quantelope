@@ -1,10 +1,15 @@
 # Define the version metadata by default, in case `git` cannot be found.
-set(_VERSION_MAJOR_  "unknown")
-set(_VERSION_MINOR_  "")
-set(_VERSION_PATCH_  "")
-set(_VERSION_SUFFIX_ "")
-set(_VERSION_HASH_   "")
-set(_VERSION_DIRTY_  "")
+# Fall back to the project-level VERSION_* declarations (release tarballs and
+# docker contexts ship without .git; upstream left these as literal "unknown").
+set(_VERSION_MAJOR_  "${VERSION_MAJOR}")
+set(_VERSION_MINOR_  "${VERSION_MINOR}")
+set(_VERSION_PATCH_  "${VERSION_PATCH}")
+set(_VERSION_SUFFIX_ "${VERSION_SUFFIX}")
+set(_VERSION_HASH_   "${VERSION_HASH_OVERRIDE}")
+set(_VERSION_DIRTY_  "false")
+if(NOT _VERSION_MAJOR_)
+   set(_VERSION_MAJOR_ "unknown")
+endif()
 
 # Construct the library target.
 add_library(

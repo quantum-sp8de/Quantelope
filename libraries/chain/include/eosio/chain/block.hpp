@@ -70,6 +70,15 @@ namespace eosio { namespace chain {
       qc_t qc;
    };
 
+   struct pq_quorum_certificate_extension : fc::reflect_init {
+      static constexpr uint16_t extension_id() { return 0x5051; } // 20561 ('PQ'), strictly > 3
+      static constexpr bool     enforce_unique() { return true; }
+
+      void reflector_init();
+
+      bytes pq_qc_packed;
+   };
+
    namespace detail {
       template<typename... Ts>
       struct block_extension_types {
@@ -80,7 +89,8 @@ namespace eosio { namespace chain {
 
    using block_extension_types = detail::block_extension_types<
          additional_block_signatures_extension,
-         quorum_certificate_extension
+         quorum_certificate_extension,
+         pq_quorum_certificate_extension
    >;
 
    using block_extension = block_extension_types::block_extension_t;
@@ -143,6 +153,7 @@ FC_REFLECT(eosio::chain::transaction_receipt_header, (status)(cpu_usage_us)(net_
 FC_REFLECT_DERIVED(eosio::chain::transaction_receipt, (eosio::chain::transaction_receipt_header), (trx) )
 FC_REFLECT(eosio::chain::additional_block_signatures_extension, (signatures));
 FC_REFLECT(eosio::chain::quorum_certificate_extension, (qc));
+FC_REFLECT(eosio::chain::pq_quorum_certificate_extension, (pq_qc_packed));
 FC_REFLECT_DERIVED(eosio::chain::signed_block, (eosio::chain::signed_block_header), (transactions)(block_extensions) )
 
 namespace fc::raw {

@@ -7,7 +7,12 @@
 
 namespace eosio { namespace chain {
 
-using shared_public_key_data = std::variant<fc::ecc::public_key_shim, fc::crypto::r1::public_key_shim, shared_string>;
+using shared_public_key_data = std::variant<
+   fc::ecc::public_key_shim,
+   fc::crypto::r1::public_key_shim,
+   shared_string,
+   fc::crypto::mldsa65::public_key_shim
+>;
 
 struct shared_public_key {
    explicit shared_public_key( shared_public_key_data&& p ) :
@@ -48,6 +53,9 @@ struct shared_public_key {
          },
          [&](const shared_string& wa) {
             return wa == std::get<shared_string>(rhs.pubkey);
+         },
+         [&](const fc::crypto::mldsa65::public_key_shim& pq) {
+            return pq._data == std::get<fc::crypto::mldsa65::public_key_shim>(rhs.pubkey)._data;
          }
       }, lhs.pubkey);
    }
@@ -68,6 +76,9 @@ struct shared_public_key {
             fc::crypto::webauthn::public_key pub;
             fc::raw::unpack(ds, pub);
             return pub == std::get<fc::crypto::webauthn::public_key>(r._storage);
+         },
+         [&](const fc::crypto::mldsa65::public_key_shim& pq) {
+            return pq._data == std::get<fc::crypto::mldsa65::public_key_shim>(r._storage)._data;
          }
       }, l.pubkey);
    }

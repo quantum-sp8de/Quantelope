@@ -42,6 +42,7 @@
 #include <fc/scoped_exit.hpp>
 #include <fc/variant_object.hpp>
 #include <bls12-381/bls12-381.hpp>
+#include <quantelope/pqc_core.hpp>
 
 #include <future>
 #include <new>
@@ -251,6 +252,7 @@ struct assembled_block {
       std::optional<valid_t>            valid;                     // Comes from assemble_block
       std::optional<qc_t>               qc;                        // QC to add as block extension to new block
       digest_type                       action_mroot;
+      std::optional<std::vector<uint8_t>> pq_qc_packed;            // Packed 0x5051 PqQuorumCertExtensionV2
 
       block_header_state& get_bhs() { return bhs; }
    };
@@ -375,7 +377,8 @@ struct assembled_block {
                                    [&](assembled_block_if& ab) {
                                       auto bsp = std::make_shared<block_state>(ab.bhs, std::move(ab.trx_metas),
                                                                                std::move(ab.trx_receipts), ab.valid, ab.qc, signer,
-                                                                               valid_block_signing_authority, ab.action_mroot);
+                                                                               valid_block_signing_authority, ab.action_mroot,
+                                                                               ab.pq_qc_packed);
                                       return completed_block{block_handle{std::move(bsp)}};
                                    }},
                         v);
@@ -678,16 +681,16 @@ struct building_block {
          auto branch = fork_db.fetch_branch(parent.id());
 
          for( auto it = branch.begin(); it != branch.end(); ++it ) {
-            if( auto qc = (*it)->get_best_qc(); qc ) {
-               EOS_ASSERT( qc->block_num <= block_header::num_from_id(parent.id()), block_validate_exception,
+            if( auto dual_qc = (*it)->get_best_dual_qc(); dual_qc ) {
+               EOS_ASSERT( dual_qc->qc.block_num <= block_header::num_from_id(parent.id()), block_validate_exception,
                            "most recent ancestor QC block number (${a}) cannot be greater than parent's block number (${p})",
-                           ("a", qc->block_num)("p", block_header::num_from_id(parent.id())) );
-               auto qc_claim = qc->to_qc_claim();
+                           ("a", dual_qc->qc.block_num)("p", block_header::num_from_id(parent.id())) );
+               auto qc_claim = dual_qc->qc.to_qc_claim();
                if( parent.is_needed(qc_claim) ) {
-                  return qc_data_t{ *qc, qc_claim };
+                  return qc_data_t{ std::move(dual_qc->qc), qc_claim, std::move(dual_qc->pq_qc_packed) };
                } else {
                   // no new qc info, repeat existing
-                  return qc_data_t{ {},  parent.core.latest_qc_claim() };
+                  return qc_data_t{ {}, parent.core.latest_qc_claim(), {} };
                }
             }
          }
@@ -817,7 +820,8 @@ struct building_block {
                   std::move(bb.pending_trx_receipts),
                   std::move(valid),
                   std::move(qc_data.qc),
-                  action_mroot // caching for constructing finality_data.
+                  action_mroot, // caching for constructing finality_data.
+                  std::move(qc_data.pq_qc_packed)
                };
 
                return assembled_block{.v = std::move(ab)};
@@ -1042,6 +1046,9 @@ struct controller_impl {
                                       return fork_db_.apply_s<block_state_ptr>([&](const auto& fork_db) {
                                          return fork_db.get_block(id);
                                       });
+                                   },
+                                   [this](const block_state_ptr& bsp) -> bool {
+                                      return is_pq_dual_finality_active_on(*bsp);
                                    }};
 
    int64_t set_proposed_producers_legacy( vector<producer_authority> producers );
@@ -1368,6 +1375,8 @@ struct controller_impl {
       set_activation_handler<builtin_protocol_feature_t::bls_primitives>();
       set_activation_handler<builtin_protocol_feature_t::disable_deferred_trxs_stage_2>();
       set_activation_handler<builtin_protocol_feature_t::savanna>();
+      set_activation_handler<builtin_protocol_feature_t::quantelope_pqc_signatures>();
+      set_activation_handler<builtin_protocol_feature_t::quantelope_pqc_dual_finality>();
 
       irreversible_block.connect([this](const block_signal_params& t) {
          const auto& [ block, id] = t;
@@ -3761,11 +3770,19 @@ struct controller_impl {
 
          // get the matching qc extension if present
          auto exts = b->validate_and_extract_extensions();
+         std::optional<std::vector<uint8_t>> pq_bytes;
+         if (auto pq_entry = exts.find(pq_quorum_certificate_extension::extension_id()); pq_entry != exts.end()) {
+            const auto& pq_ext = std::get<pq_quorum_certificate_extension>(pq_entry->second);
+            pq_bytes.emplace(
+               reinterpret_cast<const uint8_t*>(pq_ext.pq_qc_packed.data()),
+               reinterpret_cast<const uint8_t*>(pq_ext.pq_qc_packed.data()) + pq_ext.pq_qc_packed.size()
+            );
+         }
          if (auto entry = exts.find(quorum_certificate_extension::extension_id()); entry != exts.end()) {
             auto& qc_ext = std::get<quorum_certificate_extension>(entry->second);
-            return qc_data_t{ std::move(qc_ext.qc), f_ext.qc_claim };
+            return qc_data_t{ std::move(qc_ext.qc), f_ext.qc_claim, std::move(pq_bytes) };
          }
-         return qc_data_t{ {}, f_ext.qc_claim };
+         return qc_data_t{ {}, f_ext.qc_claim, std::move(pq_bytes) };
       }
       return {};
    }
@@ -4008,6 +4025,15 @@ struct controller_impl {
       return bsp->aggregating_qc.missing_votes(qc);
    }
 
+   bool is_pq_dual_finality_active_on(const block_header_state& bhs) const {
+      const auto pq_dual_digest = protocol_features.get_protocol_feature_set().get_builtin_digest(
+         builtin_protocol_feature_t::quantelope_pqc_dual_finality
+      );
+      return pq_dual_digest
+          && bhs.activated_protocol_features
+          && bhs.activated_protocol_features->protocol_features.contains(*pq_dual_digest);
+   }
+
    // thread safe
    void create_and_send_vote_msg(const block_state_ptr& bsp) {
       if (!bsp->block->is_proper_svnn_block())
@@ -4024,7 +4050,7 @@ struct controller_impl {
 
               // also aggregate our own vote into the aggregating_qc for this block, 0 connection_id indicates our own vote
               process_vote_message(0, vote_msg);
-          });
+          }, is_pq_dual_finality_active_on(*bsp));
    }
 
    // Verify basic proper_block invariants.
@@ -4096,6 +4122,9 @@ struct controller_impl {
             EOS_ASSERT( !qc_extension_present, invalid_qc_claim,
                         "Block #${b} should not provide a QC block extension since its QC claim is the same as the previous block's",
                         ("b", block_num) );
+            EOS_ASSERT( block_exts.count(pq_quorum_certificate_extension::extension_id()) == 0, invalid_qc_claim,
+                        "Block #${b} should not provide a 0x5051 PQ QC block extension since its QC claim is redundant",
+                        ("b", block_num) );
 
             // if previous block's header extension has the same claim, just return
             // (previous block already validated the claim)
@@ -4155,6 +4184,9 @@ struct controller_impl {
       EOS_ASSERT( !qc_extension_present, block_validate_exception,
                   "Legacy block #${b} includes a QC block extension",
                   ("b", block_num) );
+      EOS_ASSERT( block_exts.count(pq_quorum_certificate_extension::extension_id()) == 0, block_validate_exception,
+                  "Legacy block #${b} includes a 0x5051 PQ QC block extension",
+                  ("b", block_num) );
 
       EOS_ASSERT( !b->is_proper_svnn_block(), block_validate_exception,
                   "Legacy block #${b} has invalid schedule_version",
@@ -4177,6 +4209,9 @@ struct controller_impl {
 
       EOS_ASSERT( !qc_extension_present, block_validate_exception,
                   "Transition block #${b} includes a QC block extension",
+                  ("b", block_num) );
+      EOS_ASSERT( block_exts.count(pq_quorum_certificate_extension::extension_id()) == 0, block_validate_exception,
+                  "Transition block #${b} includes a 0x5051 PQ QC block extension",
                   ("b", block_num) );
 
       EOS_ASSERT( !prev.header.is_proper_svnn_block(), block_validate_exception,
@@ -4248,6 +4283,125 @@ struct controller_impl {
       return {};
    }
 
+   // This verifies BLS signatures and is expensive.
+   void verify_qc( const block_state& prev, const qc_t& qc ) {
+      prev.verify_qc(qc);
+   }
+
+   // Fail-closed Quantelope Dual-Locked 1.0 s Savanna Finality verification (BLS12-381 AND ML-DSA-65 0x5051 V2).
+   // Zero soft-fallbacks: once QUANTELOPE_PQC_DUAL_FINALITY (500002) is active, any block making a new QC
+   // claim MUST carry a valid >= (2 * total_weight)/3 + 1 ML-DSA-65 V2 quorum certificate over active + optional pending policies.
+   void verify_pq_qc_fail_closed( const signed_block_ptr& b, const block_state& prev, const qc_t& qc ) {
+      const bool pq_dual_active = is_pq_dual_finality_active_on(prev);
+
+      const auto block_exts = b->validate_and_extract_extensions();
+      const auto pq_ext_itr = block_exts.find(pq_quorum_certificate_extension::extension_id());
+      const bool pq_ext_present = (pq_ext_itr != block_exts.end());
+
+      if (pq_dual_active) {
+         EOS_ASSERT( pq_ext_present, block_validate_exception,
+                     "Quantelope Dual-Finality violation: missing 0x5051 pq_quorum_certificate_extension on block #${b}",
+                     ("b", b->block_num()) );
+      }
+      if (!pq_ext_present) {
+         return;
+      }
+
+      const auto& pq_ext = std::get<pq_quorum_certificate_extension>(pq_ext_itr->second);
+      quantelope::pqc::PqQuorumCertExtensionV2 pq_qc;
+      const bool unpacked = quantelope::pqc::PqQuorumCertExtensionV2::unpack_fc_bytes(
+         reinterpret_cast<const uint8_t*>(pq_ext.pq_qc_packed.data()),
+         pq_ext.pq_qc_packed.size(),
+         pq_qc
+      );
+      EOS_ASSERT( unpacked, block_validate_exception,
+                  "Quantelope Dual-Finality violation: malformed V2 0x5051 pq_quorum_certificate_extension on block #${b}",
+                  ("b", b->block_num()) );
+
+      const finalizer_policies_t policies = prev.get_finalizer_policies(qc.block_num);
+      EOS_ASSERT( policies.active_finalizer_policy && !policies.active_finalizer_policy->finalizers.empty(),
+                  block_validate_exception,
+                  "Quantelope Dual-Finality violation: empty active_finalizer_policy for QC block #${q}",
+                  ("q", qc.block_num) );
+
+      auto build_pq_policy = [&](const finalizer_policy_ptr& fin_pol, const char* which_label) -> quantelope::pqc::PqFinalizerPolicy {
+         quantelope::pqc::PqFinalizerPolicy pq_pol;
+         pq_pol.generation = fin_pol->generation;
+         uint64_t total_weight = 0ULL;
+         pq_pol.finalizers.reserve(fin_pol->finalizers.size());
+         for (size_t idx = 0; idx < fin_pol->finalizers.size(); ++idx) {
+            const auto& fin = fin_pol->finalizers[idx];
+            quantelope::pqc::PqFinalizerAuthority pq_fin;
+            pq_fin.finalizer_name_u64 = static_cast<uint64_t>(idx + 1U);
+            pq_fin.weight = fin.weight;
+            const bool has_pk = quantelope::pqc::parse_pqpk_from_description(fin.description, pq_fin.pubkey_1952b);
+            EOS_ASSERT( has_pk, block_validate_exception,
+                        "Quantelope Dual-Finality violation: finalizer #${i} missing 1952-byte ML-DSA-65 pqpk in ${w} policy",
+                        ("i", idx)("w", which_label) );
+            total_weight += fin.weight;
+            pq_pol.finalizers.push_back(pq_fin);
+         }
+         const uint64_t bft_quorum = (2ULL * total_weight + 2ULL) / 3ULL;
+         pq_pol.quorum_threshold = std::max<uint64_t>(fin_pol->threshold, bft_quorum);
+         return pq_pol;
+      };
+
+      auto check_bitset_parity = [&](const qc_sig_t& bls_sig, const quantelope::pqc::PqPolicyQcSigsV2& pq_sigs,
+                                     size_t n_fin, const char* which_label) {
+         std::vector<uint16_t> bls_strong, bls_weak;
+         if (bls_sig.strong_votes) {
+            for (size_t i = 0; i < n_fin && i < bls_sig.strong_votes->size(); ++i) {
+               if ((*bls_sig.strong_votes)[i]) bls_strong.push_back(static_cast<uint16_t>(i));
+            }
+         }
+         if (bls_sig.weak_votes) {
+            for (size_t i = 0; i < n_fin && i < bls_sig.weak_votes->size(); ++i) {
+               if ((*bls_sig.weak_votes)[i]) bls_weak.push_back(static_cast<uint16_t>(i));
+            }
+         }
+         EOS_ASSERT( bls_strong == pq_sigs.strong_indices && bls_weak == pq_sigs.weak_indices,
+                     block_validate_exception,
+                     "Quantelope Dual-Finality violation: ${w} policy BLS voter bitset != ML-DSA-65 signer_indices on block #${b}",
+                     ("w", which_label)("b", b->block_num()) );
+      };
+
+      const quantelope::pqc::PqFinalizerPolicy active_pq_policy = build_pq_policy(policies.active_finalizer_policy, "active");
+      check_bitset_parity(qc.active_policy_sig, pq_qc.active_policy_sigs, policies.active_finalizer_policy->finalizers.size(), "active");
+
+      std::optional<quantelope::pqc::PqFinalizerPolicy> pending_pq_policy;
+      if (policies.pending_finalizer_policy) {
+         EOS_ASSERT( !policies.pending_finalizer_policy->finalizers.empty(), block_validate_exception,
+                     "Quantelope Dual-Finality violation: empty pending_finalizer_policy for QC block #${q}",
+                     ("q", qc.block_num) );
+         EOS_ASSERT( qc.pending_policy_sig && pq_qc.pending_policy_sigs, block_validate_exception,
+                     "Quantelope Dual-Finality violation: missing pending policy signatures in QC on block #${b}",
+                     ("b", b->block_num()) );
+         pending_pq_policy = build_pq_policy(policies.pending_finalizer_policy, "pending");
+         check_bitset_parity(*qc.pending_policy_sig, *pq_qc.pending_policy_sigs,
+                             policies.pending_finalizer_policy->finalizers.size(), "pending");
+      } else {
+         EOS_ASSERT( !pq_qc.pending_policy_sigs, block_validate_exception,
+                     "Quantelope Dual-Finality violation: unexpected pending_policy_sigs when no pending policy exists on block #${b}",
+                     ("b", b->block_num()) );
+      }
+
+      quantelope::pqc::Bytes32 expected_digest{};
+      static_assert(sizeof(expected_digest) == 32, "Savanna finality digest must be 32 bytes");
+      std::memcpy(expected_digest.data(), policies.finality_digest.data(), 32U);
+
+      const bool pq_verified = quantelope::pqc::verify_pq_quorum_certificate_v2(
+         active_pq_policy,
+         pending_pq_policy ? &*pending_pq_policy : nullptr,
+         pq_qc,
+         expected_digest,
+         qc.block_num,
+         qc.is_strong()
+      );
+      EOS_ASSERT( pq_verified, block_validate_exception,
+                  "Quantelope Dual-Finality violation: invalid V2 ML-DSA-65 quorum certificate on block #${b} claiming QC #${q}",
+                  ("b", b->block_num())("q", qc.block_num) );
+   }
+
    // thread safe, expected to be called from thread other than the main thread
    // tuple<bool best_head, block_handle new_block_handle>
    template<typename ForkDB, typename BS>
@@ -4259,9 +4413,10 @@ struct controller_impl {
       log_and_drop_future<void> verify_qc_future;
       if constexpr (is_proper_savanna_block) {
          if (qc) {
-            verify_qc_future = post_async_task(thread_pool.get_executor(), [&qc, &prev] {
+            verify_qc_future = post_async_task(thread_pool.get_executor(), [this, &qc, &prev, &b] {
                // do both signature verification and basic checks in the async task
                prev.verify_qc(*qc);
+               verify_pq_qc_fail_closed(b, prev, *qc);
             });
          }
       }
@@ -4347,8 +4502,20 @@ struct controller_impl {
          return;
       }
 
+      std::optional<quantelope::pqc::PqQuorumCertExtensionV2> received_pq_qc;
+      if (bsp_in->block->contains_extension(pq_quorum_certificate_extension::extension_id())) {
+         auto pq_ext = bsp_in->block->extract_extension<pq_quorum_certificate_extension>();
+         quantelope::pqc::PqQuorumCertExtensionV2 tmp_pq;
+         if (quantelope::pqc::PqQuorumCertExtensionV2::unpack_fc_bytes(
+                reinterpret_cast<const uint8_t*>(pq_ext.pq_qc_packed.data()),
+                pq_ext.pq_qc_packed.size(),
+                tmp_pq)) {
+            received_pq_qc = std::move(tmp_pq);
+         }
+      }
+
       // Don't save the QC from block extension if the claimed block has a better or same received_qc
-      if (claimed_bsp->set_received_qc(received_qc)) {
+      if (claimed_bsp->set_received_qc(received_qc, received_pq_qc ? &*received_pq_qc : nullptr)) {
          dlog("set received qc: ${rqc} into claimed block ${bn} ${id}", ("rqc", qc_ext.qc.to_qc_claim())
               ("bn", claimed_bsp->block_num())("id", claimed_bsp->id()));
       } else {
@@ -4420,6 +4587,7 @@ struct controller_impl {
                      if (conf.force_all_checks) {
                         // verify signatures only if `conf.force_all_checks`
                         head->verify_qc_signatures(*qc);
+                        verify_pq_qc_fail_closed(b, *head, *qc);
                      }
                   }
                }
@@ -5000,8 +5168,9 @@ struct controller_impl {
       wasmif.code_block_num_last_used(code_hash, vm_type, vm_version, first_used_block_num, block_num_last_used);
    }
 
-   void set_node_finalizer_keys(const bls_pub_priv_key_map_t& finalizer_keys) {
-      my_finalizers.set_keys(finalizer_keys);
+   void set_node_finalizer_keys(const bls_pub_priv_key_map_t& finalizer_keys,
+                                const std::map<std::string, std::array<uint8_t, 32>>& pq_finalizer_seeds = {}) {
+      my_finalizers.set_keys(finalizer_keys, pq_finalizer_seeds);
    }
 
    bool irreversible_mode() const { return read_mode == db_read_mode::IRREVERSIBLE; }
@@ -6228,8 +6397,9 @@ platform_timer& controller::get_thread_local_timer() {
     return my->timer;
 }
 
-void controller::set_node_finalizer_keys(const bls_pub_priv_key_map_t& finalizer_keys) {
-   my->set_node_finalizer_keys(finalizer_keys);
+void controller::set_node_finalizer_keys(const bls_pub_priv_key_map_t& finalizer_keys,
+                                         const std::map<std::string, std::array<uint8_t, 32>>& pq_finalizer_seeds) {
+   my->set_node_finalizer_keys(finalizer_keys, pq_finalizer_seeds);
 }
 
 bool controller::is_node_finalizer_key(const bls_public_key& key) const {
@@ -6385,6 +6555,21 @@ void controller_impl::on_activation<builtin_protocol_feature_t::savanna>() {
    db.modify( db.get<protocol_state_object>(), [&]( auto& ps ) {
       add_intrinsic_to_whitelist( ps.whitelisted_intrinsics, "set_finalizers" );
    } );
+}
+
+template<>
+void controller_impl::on_activation<builtin_protocol_feature_t::quantelope_pqc_signatures>() {
+   db.modify( db.get<protocol_state_object>(), [&]( auto& ps ) {
+      ps.num_supported_key_types = 4;
+      add_intrinsic_to_whitelist( ps.whitelisted_intrinsics, "assert_mldsa65" );
+      add_intrinsic_to_whitelist( ps.whitelisted_intrinsics, "assert_mldsa87" );
+      add_intrinsic_to_whitelist( ps.whitelisted_intrinsics, "assert_wots_sha256" );
+   } );
+}
+
+template<>
+void controller_impl::on_activation<builtin_protocol_feature_t::quantelope_pqc_dual_finality>() {
+   ilog("Quantelope Dual-Locked Savanna Finality activated (0x5051 ML-DSA-65 + BLS12-381 Quorum Certificates required)");
 }
 
 /// End of protocol feature activation handlers

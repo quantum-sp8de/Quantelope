@@ -11,6 +11,7 @@ set( Boost_USE_STATIC_LIBS ON CACHE STRING "ON or OFF" )
 set( BOOST_EXCLUDE_LIBRARIES "mysql" )
 add_subdirectory( boost EXCLUDE_FROM_ALL )
 
+add_subdirectory( sp8de_pqc )
 add_subdirectory( libfc )
 add_subdirectory( builtins )
 add_subdirectory( softfloat )

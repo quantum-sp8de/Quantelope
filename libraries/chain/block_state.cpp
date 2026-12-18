@@ -6,6 +6,7 @@
 #include <eosio/chain/exceptions.hpp>
 
 #include <fc/crypto/bls_utils.hpp>
+#include <quantelope/pqc_core.hpp>
 
 namespace eosio::chain {
 
@@ -103,7 +104,8 @@ block_state::block_state(const block_header_state&                bhs,
                          const std::optional<qc_t>&               qc,
                          const signer_callback_type&              signer,
                          const block_signing_authority&           valid_block_signing_authority,
-                         const digest_type&                       action_mroot)
+                         const digest_type&                       action_mroot,
+                         const std::optional<std::vector<uint8_t>>& pq_qc_packed)
    : block_header_state(bhs)
    , block()
    , strong_digest(compute_finality_digest())
@@ -121,6 +123,17 @@ block_state::block_state(const block_header_state&                bhs,
       fc_dlog(vote_logger, "integrate qc ${qc} into block ${bn} ${id}", ("qc", qc->to_qc_claim())("bn", block_num())("id", id()));
       emplace_extension(new_block->block_extensions,
                         quorum_certificate_extension::extension_id(), fc::raw::pack( *qc ));
+
+      if (pq_qc_packed && !pq_qc_packed->empty()) {
+         pq_quorum_certificate_extension ext_obj;
+         ext_obj.pq_qc_packed.assign(
+            reinterpret_cast<const char*>(pq_qc_packed->data()),
+            reinterpret_cast<const char*>(pq_qc_packed->data()) + pq_qc_packed->size()
+         );
+         emplace_extension(new_block->block_extensions,
+                           pq_quorum_certificate_extension::extension_id(),
+                           fc::raw::pack(ext_obj));
+      }
    }
 
    sign(*new_block, block_id, signer, valid_block_signing_authority);
@@ -255,9 +268,9 @@ void block_state::set_trxs_metas( deque<transaction_metadata_ptr>&& trxs_metas, 
 }
 
 // Called from vote threads
-aggregate_vote_result_t block_state::aggregate_vote(uint32_t connection_id, const vote_message& vote) {
+aggregate_vote_result_t block_state::aggregate_vote(uint32_t connection_id, const vote_message& vote, bool require_pq_sig) {
    auto finalizer_digest = vote.strong ? strong_digest.to_uint8_span() : std::span<const uint8_t>(weak_digest);
-   return aggregating_qc.aggregate_vote(connection_id, vote, block_id, finalizer_digest);
+   return aggregating_qc.aggregate_vote(connection_id, vote, block_id, finalizer_digest, strong_digest, require_pq_sig);
 }
 
 // Only used for testing

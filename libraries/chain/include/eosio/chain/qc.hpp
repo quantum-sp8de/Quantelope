@@ -9,11 +9,14 @@
 #include <fc/crypto/bls_public_key.hpp>
 #include <fc/crypto/bls_signature.hpp>
 #include <fc/bitutil.hpp>
+#include <quantelope/pqc_core.hpp>
 #include <array>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <vector>
 
 namespace eosio::chain {
 
@@ -108,6 +111,7 @@ namespace eosio::chain {
       qc_claim_t qc_claim;     // describes the above qc_t. In rare cases (bootstrap, starting from snapshot,
                                // disaster recovery), we may not have a qc_t so we use the `lib` block_num
                                // and specify `weak`.
+      std::optional<std::vector<uint8_t>> pq_qc_packed{}; // Packed PqQuorumCertExtensionV2 (0x5051)
    };
 
    /**
@@ -136,20 +140,22 @@ namespace eosio::chain {
             std::atomic<bool> value;
          };
 
-         vote_bitset_t                  bitset;
-         bls_aggregate_signature        sig;
-         std::vector<bit_processed>     processed; // avoid locking mutex for bitset duplicate check
+         vote_bitset_t                    bitset;
+         bls_aggregate_signature          sig;
+         std::vector<bit_processed>       processed; // avoid locking mutex for bitset duplicate check
+         std::vector<std::vector<uint8_t>> pq_sigs;  // per-finalizer 3309-byte ML-DSA-65 signature when present
 
          void reflector_init();
       public:
          explicit votes_t(size_t num_finalizers)
             : bitset(num_finalizers)
-            , processed(num_finalizers) {}
+            , processed(num_finalizers)
+            , pq_sigs(num_finalizers) {}
 
          // thread safe
          bool has_voted(size_t index) const;
 
-         void add_vote(size_t index, const bls_signature& sig);
+         void add_vote(size_t index, const bls_signature& sig, std::span<const uint8_t> pq_sig = {});
 
          template<class CB>
          void visit_bitset(const CB& cb) const {
@@ -169,12 +175,18 @@ namespace eosio::chain {
          return s == state_t::strong || s == state_t::weak_achieved || s == state_t::weak_final;
       }
 
+      struct best_dual_policy_qc_t {
+         qc_sig_t                                        qc_sig;
+         std::optional<quantelope::pqc::PqPolicyQcSigsV2> pq_sigs;
+      };
+
       vote_result_t add_vote(uint32_t connection_id,
                              block_num_type block_num,
                              bool strong,
                              size_t index,
                              const bls_signature& sig,
-                             uint64_t weight);
+                             uint64_t weight,
+                             std::span<const uint8_t> pq_sig = {});
 
       bool has_voted(size_t index) const;
 
@@ -189,31 +201,35 @@ namespace eosio::chain {
       state_t state() const { std::lock_guard g(*_mtx); return aggregating_state; };
 
       std::optional<qc_sig_t> get_best_qc() const;
+      std::optional<best_dual_policy_qc_t> get_best_dual_qc_sig() const;
       // return true if better qc
-      bool set_received_qc_sig(const qc_sig_t& qc);
+      bool set_received_qc_sig(const qc_sig_t& qc, std::optional<std::vector<uint8_t>> pq_policy_packed = {});
       bool received_qc_sig_is_strong() const;
    private:
       friend struct fc::reflector<aggregating_qc_sig_t>;
       friend class qc_chain;
-      std::unique_ptr<std::mutex> _mtx;
-      std::optional<qc_sig_t>     received_qc_sig; // best qc_t received from the network inside block extension
-      uint64_t                    quorum {0};
-      uint64_t                    max_weak_sum_before_weak_final {0}; // max weak sum before becoming weak_final
-      state_t                     aggregating_state { state_t::unrestricted };
-      uint64_t                    strong_sum {0}; // accumulated sum of strong votes so far
-      uint64_t                    weak_sum {0}; // accumulated sum of weak votes so far
-      votes_t                     weak_votes {0};
-      votes_t                     strong_votes {0};
+      std::unique_ptr<std::mutex>         _mtx;
+      std::optional<qc_sig_t>             received_qc_sig; // best qc_t received from the network inside block extension
+      uint64_t                            quorum {0};
+      uint64_t                            max_weak_sum_before_weak_final {0}; // max weak sum before becoming weak_final
+      state_t                             aggregating_state { state_t::unrestricted };
+      uint64_t                            strong_sum {0}; // accumulated sum of strong votes so far
+      uint64_t                            weak_sum {0}; // accumulated sum of weak votes so far
+      votes_t                             weak_votes {0};
+      votes_t                             strong_votes {0};
+      uint64_t                            policy_generation {0};
+      std::optional<std::vector<uint8_t>> received_pq_policy_packed;
 
       // called with mutex held
       vote_result_t check_duplicate(size_t index);
       // called by add_vote, already protected by mutex
-      vote_result_t add_strong_vote(size_t index, const bls_signature& sig, uint64_t weight);
+      vote_result_t add_strong_vote(size_t index, const bls_signature& sig, uint64_t weight, std::span<const uint8_t> pq_sig);
       // called by add_vote, already protected by mutex
-      vote_result_t add_weak_vote(size_t index, const bls_signature& sig, uint64_t weight);
+      vote_result_t add_weak_vote(size_t index, const bls_signature& sig, uint64_t weight, std::span<const uint8_t> pq_sig);
 
       bool is_quorum_met_no_lock() const;
       qc_sig_t extract_qc_sig_from_aggregating() const;
+      std::optional<quantelope::pqc::PqPolicyQcSigsV2> extract_pq_policy_sigs_from_aggregating(const qc_sig_t& qc_sig) const;
    };
 
    // finalizer authority of strong, weak, or missing votes
@@ -255,19 +271,27 @@ namespace eosio::chain {
 
       aggregating_qc_t() = default;
 
-      std::optional<qc_t> get_best_qc(block_num_type block_num) const;
+      struct dual_qc_t {
+         qc_t                                qc;
+         std::optional<std::vector<uint8_t>> pq_qc_packed;
+      };
 
+      std::optional<qc_t> get_best_qc(block_num_type block_num) const;
+      std::optional<dual_qc_t> get_best_dual_qc(block_num_type block_num, const digest_type& strong_digest) const;
+      // verify qc against active and pending policy
+      void verify_qc(const qc_t& qc, const digest_type& strong_digest, const weak_digest_t& weak_digest) const;
       qc_vote_metrics_t vote_metrics(const qc_t& qc) const;
 
       // return qc missing vote's finalizers
       qc_vote_metrics_t::fin_auth_set_t missing_votes(const qc_t& qc) const;
 
       // return true if better qc
-      bool set_received_qc(const qc_t& qc);
-
+      bool set_received_qc(const qc_t& qc, const quantelope::pqc::PqQuorumCertExtensionV2* pq_qc = nullptr);
       bool received_qc_is_strong() const;
       aggregate_vote_result_t aggregate_vote(uint32_t connection_id, const vote_message& vote,
-                                             const block_id_type& block_id, std::span<const uint8_t> finalizer_digest);
+                                             const block_id_type& block_id, std::span<const uint8_t> finalizer_digest,
+                                             const digest_type& strong_digest = {},
+                                             bool require_pq_sig = false);
       vote_status_t has_voted(const bls_public_key& key) const;
       bool is_quorum_met() const;
 
@@ -284,8 +308,8 @@ namespace eosio::chain {
 
 FC_REFLECT_ENUM(eosio::chain::vote_result_t, (success)(duplicate)(unknown_public_key)(invalid_signature)(unknown_block)(max_exceeded))
 FC_REFLECT(eosio::chain::qc_sig_t, (strong_votes)(weak_votes)(sig));
-FC_REFLECT(eosio::chain::aggregating_qc_sig_t, (received_qc_sig)(quorum)(max_weak_sum_before_weak_final)(aggregating_state)(strong_sum)(weak_sum)(weak_votes)(strong_votes));
+FC_REFLECT(eosio::chain::aggregating_qc_sig_t, (received_qc_sig)(quorum)(max_weak_sum_before_weak_final)(aggregating_state)(strong_sum)(weak_sum)(weak_votes)(strong_votes)(policy_generation)(received_pq_policy_packed));
 FC_REFLECT(eosio::chain::aggregating_qc_t, (active_finalizer_policy)(pending_finalizer_policy)(active_policy_sig)(pending_policy_sig));
 FC_REFLECT_ENUM(eosio::chain::aggregating_qc_sig_t::state_t, (unrestricted)(restricted)(weak_achieved)(weak_final)(strong));
-FC_REFLECT(eosio::chain::aggregating_qc_sig_t::votes_t, (bitset)(sig));
+FC_REFLECT(eosio::chain::aggregating_qc_sig_t::votes_t, (bitset)(sig)(pq_sigs));
 FC_REFLECT(eosio::chain::qc_t, (block_num)(active_policy_sig)(pending_policy_sig));

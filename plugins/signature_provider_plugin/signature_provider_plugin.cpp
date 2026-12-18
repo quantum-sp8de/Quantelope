@@ -4,7 +4,12 @@
 #include <fc/time.hpp>
 #include <fc/network/url.hpp>
 
+#include <quantelope/pqc_core.hpp>
+#include <sp8de/seed_file.hpp>
+
 #include <boost/algorithm/string.hpp>
+#include <cstring>
+#include <memory>
 
 namespace eosio {
    static auto _signature_provider_plugin = application::register_plugin<signature_provider_plugin>();
@@ -51,6 +56,49 @@ class signature_provider_plugin_impl {
             EOS_ASSERT(pubkey == priv.get_public_key(), chain::plugin_config_exception, "Private key does not match given public key for ${pub}", ("pub", pubkey));
             return std::make_pair(pubkey, make_key_signature_provider(priv));
          }
+         else if(spec_type_str == "FILE") {
+            EOS_ASSERT(pub_key_str.starts_with("PUB_MLDSA65_"), chain::plugin_config_exception,
+                       "FILE: provider currently supports PUB_MLDSA65_ keys only; got ${pub}", ("pub", pubkey));
+            sp8de::enclave::SecureBuffer<32> seed_buf;
+            std::string err_msg;
+            EOS_ASSERT(sp8de::enclave::load_32b_seed_file(spec_data.c_str(), seed_buf, err_msg),
+                       chain::plugin_config_exception,
+                       "Failed loading ML-DSA-65 seed file for ${pub}: ${e}", ("pub", pubkey)("e", err_msg));
+
+            struct Mldsa65CachedSigner {
+               quantelope::pqc::RawMldsa65Pk pk{};
+               quantelope::pqc::RawMldsa65Sk sk{};
+               ~Mldsa65CachedSigner() {
+                  sp8de::enclave::secure_zero(sk.data(), sk.size());
+               }
+            };
+            auto signer = std::make_shared<Mldsa65CachedSigner>();
+            quantelope::pqc::Bytes32 seed32{};
+            std::memcpy(seed32.data(), seed_buf.data(), 32U);
+            quantelope::pqc::PubKeyCommit33 com{};
+            const bool ok = quantelope::pqc::generate_keypair_from_seed(seed32, signer->pk, signer->sk, com);
+            sp8de::enclave::secure_zero(seed32.data(), seed32.size());
+            seed_buf.wipe();
+            EOS_ASSERT(ok, chain::plugin_config_exception, "ML-DSA-65 key derivation failed for ${pub}", ("pub", pubkey));
+
+            fc::crypto::mldsa65::public_key_data pk_data{};
+            std::memcpy(pk_data.data, com.data(), com.size());
+            chain::public_key_type derived_pub{fc::crypto::public_key::storage_type{fc::crypto::mldsa65::public_key_shim{pk_data}}};
+            EOS_ASSERT(pubkey == derived_pub, chain::plugin_config_exception,
+                       "Seed file does not match given PUB_MLDSA65_ public key for ${pub}", ("pub", pubkey));
+
+            signature_provider_plugin::signature_provider_type fn = [signer](const chain::digest_type& digest) -> chain::signature_type {
+               quantelope::pqc::Bytes32 dig32{};
+               std::memcpy(dig32.data(), digest.data(), 32U);
+               quantelope::pqc::SigWitness5262 wit{};
+               EOS_ASSERT(quantelope::pqc::sign_transaction_digest(signer->sk, signer->pk, dig32, wit),
+                          chain::plugin_config_exception, "ML-DSA-65 signing failed");
+               fc::crypto::mldsa65::compact_signature cs{};
+               std::memcpy(cs.data, wit.data(), wit.size());
+               return chain::signature_type::from_mldsa65(fc::crypto::mldsa65::signature_shim(cs));
+            };
+            return std::make_pair(pubkey, std::move(fn));
+         }
          else if(spec_type_str == "KEOSD")
             return std::make_pair(pubkey, make_keosd_signature_provider(spec_data, pubkey));
          EOS_THROW(chain::plugin_config_exception, "Unsupported key provider type \"${t}\"", ("t", spec_type_str));
@@ -72,8 +120,9 @@ const char* const signature_provider_plugin::signature_provider_help_text() cons
           "Where:\n"
           "   <public-key>    \tis a string form of a valid Antelope public key, including BLS finalizer key\n"
           "   <provider-spec> \tis a string in the form <provider-type>:<data>\n"
-          "   <provider-type> \tis KEY, KEOSD, or SE\n"
+          "   <provider-type> \tis KEY, FILE, KEOSD, or SE\n"
           "   KEY:<data>      \tis a string form of a valid Antelope private key which maps to the provided public key\n"
+          "   FILE:<path>     \tis a mode-0600 32-byte raw seed file for PUB_MLDSA65_ keys\n"
           "   KEOSD:<data>    \tis the URL where keosd is available and the appropriate wallet(s) are unlocked\n\n"
           ;
 

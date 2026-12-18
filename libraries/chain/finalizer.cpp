@@ -129,19 +129,56 @@ bool finalizer::maybe_update_fsi(const block_state_ptr& bsp) {
 // ----------------------------------------------------------------------------------------
 vote_message_ptr finalizer::maybe_vote(const bls_public_key& pub_key,
                                        const block_state_ptr& bsp,
-                                       const digest_type& digest) {
+                                       const digest_type& digest,
+                                       const finalizer_authority_ptr& active_auth,
+                                       const finalizer_authority_ptr& pending_auth,
+                                       bool pq_dual_active) {
+   // Pre-validate PQ finalizer key binding BEFORE calling decide_vote(bsp), because decide_vote mutates FSI.
+   bool attach_pq_sig = false;
+   if (has_pq_key) {
+      auto auth_matches = [&](const finalizer_authority_ptr& auth) -> bool {
+         if (!auth) return true;
+         quantelope::pqc::RawMldsa65Pk expected_pk{};
+         return quantelope::pqc::parse_pqpk_from_description(auth->description, expected_pk) && expected_pk == pq_pub_key;
+      };
+      if ((active_auth || pending_auth) && auth_matches(active_auth) && auth_matches(pending_auth)) {
+         attach_pq_sig = true;
+      }
+   }
+   if (pq_dual_active && !attach_pq_sig) {
+      fc_elog(vote_logger, "refusing to vote on block ${bn}: QUANTELOPE_PQC_DUAL_FINALITY active but local ML-DSA-65 key missing or mismatched for ${k}",
+              ("bn", bsp->block_num())("k", pub_key.to_string().substr(0, 20)));
+      return {};
+   }
+
    finalizer::vote_decision decision = decide_vote(bsp).decision;
    if (decision == vote_decision::strong_vote || decision == vote_decision::weak_vote) {
       try {
+         const bool is_strong = (decision == vote_decision::strong_vote);
          bls_signature sig;
-         if (decision == vote_decision::weak_vote) {
+         if (!is_strong) {
             // if voting weak, the digest to sign should be a hash of the concatenation of the finalizer_digest
             // and the string "WEAK"
-            sig =  priv_key.sign(create_weak_digest(digest));
+            sig = priv_key.sign(create_weak_digest(digest));
          } else {
-            sig =  priv_key.sign({(uint8_t*)digest.data(), (uint8_t*)digest.data() + digest.data_size()});
+            sig = priv_key.sign({(uint8_t*)digest.data(), (uint8_t*)digest.data() + digest.data_size()});
          }
-         return std::make_shared<vote_message>(bsp->id(), decision == vote_decision::strong_vote, pub_key, sig);
+         std::optional<std::vector<uint8_t>> pq_sig_vec;
+         if (attach_pq_sig) {
+            quantelope::pqc::Bytes32 qc_dig{};
+            static_assert(sizeof(qc_dig) == 32, "Savanna finality digest must be 32 bytes");
+            std::memcpy(qc_dig.data(), digest.data(), 32U);
+            quantelope::pqc::RawMldsa65Sig raw_pq_sig{};
+            if (!quantelope::pqc::sign_pq_qc_vote(pq_priv_key, qc_dig, is_strong, raw_pq_sig)) {
+               fc_elog(vote_logger, "ML-DSA-65 sign_pq_qc_vote failed on block ${bn}", ("bn", bsp->block_num()));
+               if (pq_dual_active) {
+                  return {};
+               }
+            } else {
+               pq_sig_vec.emplace(raw_pq_sig.begin(), raw_pq_sig.end());
+            }
+         }
+         return std::make_shared<vote_message>(bsp->id(), is_strong, pub_key, sig, std::move(pq_sig_vec));
       } FC_LOG_AND_DROP() // bls_signature can throw if invalid signature
    }
    return {};
@@ -383,7 +420,8 @@ my_finalizers_t::fsi_map my_finalizers_t::load_finalizer_safety_info() {
 
 
 // ----------------------------------------------------------------------------------------
-void my_finalizers_t::set_keys(const std::map<std::string, std::string>& finalizer_keys) {
+void my_finalizers_t::set_keys(const std::map<std::string, std::string>& finalizer_keys,
+                               const std::map<std::string, std::array<uint8_t, 32>>& pq_finalizer_seeds) {
    if (finalizer_keys.empty())
       return;
 
@@ -393,7 +431,18 @@ void my_finalizers_t::set_keys(const std::map<std::string, std::string>& finaliz
       auto public_key {bls_public_key{pub_key_str}};
       auto it  = safety_info.find(public_key);
       const auto& fsi = it != safety_info.end() ? it->second : default_fsi;
-      finalizers.emplace(public_key, finalizer{bls_private_key{priv_key_str}, fsi});
+      finalizer entry{bls_private_key{priv_key_str}, fsi};
+      if (auto pq_it = pq_finalizer_seeds.find(pub_key_str); pq_it != pq_finalizer_seeds.end()) {
+         quantelope::pqc::PubKeyCommit33 com{};
+         EOS_ASSERT(
+            quantelope::pqc::generate_keypair_from_seed(pq_it->second, entry.pq_pub_key, entry.pq_priv_key, com),
+            finalizer_safety_exception,
+            "Failed to derive ML-DSA-65 finalizer keypair from 32-byte seed for ${pk}",
+            ("pk", pub_key_str)
+         );
+         entry.has_pq_key = true;
+      }
+      finalizers.emplace(public_key, std::move(entry));
    }
 
    // Now that we have updated the  finalizer_safety_info of our local finalizers,

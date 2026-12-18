@@ -26,6 +26,7 @@
 #include <iostream>
 #include <algorithm>
 #include <mutex>
+#include <sp8de/seed_file.hpp>
 
 using boost::signals2::scoped_connection;
 using std::string;
@@ -542,10 +543,12 @@ struct implicit_production_pause_vote_tracker {
    // Used for lookup of producer name, if n is not a valid producer name then the conversion will create an
    // account_name that doesn't match.
    static account_name to_account_name_safe(const std::string& n) {
-      // quick conversion without full checks
-      if (n.size() > 12)
+      // Quantelope finalizer descriptions use "{producer}|pqpk:{hex}"; strip metadata suffix after '|'
+      const auto bar = n.find('|');
+      const std::string prefix = (bar == std::string::npos) ? n : n.substr(0, bar);
+      if (prefix.size() > 12)
          return {}; // producer names (account_name) are limited to 12 chars, tables and other names can be 13
-      return eosio::chain::string_to_name(n); // n with invalid chars are encoded as 0 without throwing exception
+      return eosio::chain::string_to_name(prefix); // n with invalid chars are encoded as 0 without throwing exception
    }
 
 private:
@@ -692,6 +695,7 @@ public:
    using signature_provider_type = signature_provider_plugin::signature_provider_type;
    std::map<chain::public_key_type, signature_provider_type> _signature_providers;
    chain::bls_pub_priv_key_map_t                     _finalizer_keys; // public, private
+   std::map<std::string, std::array<uint8_t, 32>>    _pq_finalizer_seeds; // BLS pubkey string -> 32-byte ML-DSA-65 seed (wiped after startup)
    std::set<chain::account_name>                     _producers;
    chain::db_read_mode                               _db_read_mode = db_read_mode::HEAD;
    block_timing_util::producer_watermarks            _producer_watermarks;
@@ -1290,6 +1294,8 @@ void producer_plugin::set_program_options(
                {default_priv_key.get_public_key().to_string({}) + "=KEY:" + default_priv_key.to_string({})},
                 default_priv_key.get_public_key().to_string({}) + "=KEY:" + default_priv_key.to_string({})),
                app().get_plugin<signature_provider_plugin>().signature_provider_help_text())
+         ("pq-finalizer-provider", boost::program_options::value<vector<string>>()->composing()->multitoken(),
+          "Pair <PUB_BLS_...>=FILE:<path> binding a local BLS finalizer public key to a 0600 32-byte ML-DSA-65 seed file for 0x5051 dual finality votes")
          ("greylist-account", boost::program_options::value<vector<string>>()->composing()->multitoken(),
           "account that can not access to extended CPU/NET virtual resources")
          ("greylist-limit", boost::program_options::value<uint32_t>()->default_value(1000),
@@ -1386,6 +1392,24 @@ void producer_plugin_impl::plugin_initialize(const boost::program_options::varia
             elog("Malformed signature provider: \"${val}\", ignoring!", ("val", key_spec_pair));
             throw;
          }
+      }
+   }
+
+   if (options.count("pq-finalizer-provider")) {
+      const std::vector<std::string> pq_specs = options["pq-finalizer-provider"].as<std::vector<std::string>>();
+      for (const auto& pq_spec : pq_specs) {
+         auto [pub_key_str, spec_type_str, spec_data] = signature_provider_plugin::parse_signature_provider_spec(pq_spec);
+         EOS_ASSERT(pub_key_str.starts_with("PUB_BLS"), plugin_config_exception,
+                    "pq-finalizer-provider key must start with PUB_BLS: ${k}", ("k", pub_key_str));
+         EOS_ASSERT(spec_type_str == "FILE", plugin_config_exception,
+                    "pq-finalizer-provider only supports FILE:<path> 0600 32-byte seed custody; got ${t}", ("t", spec_type_str));
+         sp8de::enclave::SecureBuffer<32> seed_buf;
+         std::string err_msg;
+         EOS_ASSERT(sp8de::enclave::load_32b_seed_file(spec_data.c_str(), seed_buf, err_msg),
+                    plugin_config_exception,
+                    "pq-finalizer-provider failed loading seed file for ${k}: ${e}", ("k", pub_key_str)("e", err_msg));
+         auto& dst = _pq_finalizer_seeds[pub_key_str];
+         std::memcpy(dst.data(), seed_buf.data(), 32U);
       }
    }
 
@@ -1592,7 +1616,11 @@ void producer_plugin_impl::plugin_startup() {
       EOS_ASSERT(!is_configured_producer() || chain_plug->accept_transactions(), plugin_config_exception,
                  "node cannot have any producer-name configured because no block production is possible with no [api|p2p]-accepted-transactions");
 
-      chain.set_node_finalizer_keys(_finalizer_keys);
+      chain.set_node_finalizer_keys(_finalizer_keys, _pq_finalizer_seeds);
+      for (auto& [k, seed] : _pq_finalizer_seeds) {
+         sp8de::enclave::secure_zero(seed.data(), seed.size());
+      }
+      _pq_finalizer_seeds.clear();
 
       _accepted_block_connection.emplace(chain.accepted_block().connect([this](const block_signal_params& t) {
          const auto& [ block, id ] = t;
@@ -1669,6 +1697,19 @@ void producer_plugin_impl::plugin_startup() {
          elog("Exception in producer timer thread, exiting: ${e}", ("e", e.to_detail_string()));
          app().quit();
       } );
+
+      if (const char* auto_pre = std::getenv("QUANTELOPE_AUTO_PREACTIVATE_GENESIS");
+          auto_pre && std::string_view(auto_pre) == "1" &&
+          !chain.is_builtin_activated(chain::builtin_protocol_feature_t::preactivate_feature)) {
+         if (auto pre_dig = chain.get_protocol_feature_manager().get_builtin_digest(
+                chain::builtin_protocol_feature_t::preactivate_feature)) {
+            producer_plugin::scheduled_protocol_feature_activations sched;
+            sched.protocol_features_to_activate.push_back(*pre_dig);
+            schedule_protocol_feature_activations(sched);
+            ilog("Quantelope hardened genesis: auto-scheduled PREACTIVATE_FEATURE (${d}) without producer_api_plugin",
+                 ("d", *pre_dig));
+         }
+      }
 
       // start production after net_plugin has started in case there are poison blocks in the fork database
       app().executor().post(priority::high, exec_queue::read_write, [this]() {

@@ -363,6 +363,34 @@ host function call will trigger a transition to the Savanna consensus algorithm.
               builtin_protocol_feature_t::disable_deferred_trxs_stage_2
             }
          } )
+         (  builtin_protocol_feature_t::quantelope_pqc_signatures, builtin_protocol_feature_spec{
+            "QUANTELOPE_PQC_SIGNATURES",
+            fc::variant("41c55538be8aa13e3fa6f3a3dca3275fb38db965bf8c00e3541883922fbf0ab8").as<digest_type>(),
+            // SHA256 hash of the raw message below within the comment delimiters (exclude newline after /*) (do not modify message below).
+/*
+Builtin protocol feature: QUANTELOPE_PQC_SIGNATURES
+Depends on: WEBAUTHN_KEY
+
+Activates Variant 3 post-quantum account keys (PUB_MLDSA65_ and SIG_MLDSA65_,
+NIST FIPS 204 ML-DSA-65) and native WASM32 PQC host intrinsics
+(assert_mldsa65, assert_mldsa87, assert_wots_sha256).
+*/
+            {builtin_protocol_feature_t::webauthn_key}
+         } )
+         (  builtin_protocol_feature_t::quantelope_pqc_dual_finality, builtin_protocol_feature_spec{
+            "QUANTELOPE_PQC_DUAL_FINALITY",
+            fc::variant("2c069201cbe6500bc9436882b9662962467c6961d21213cfbbc7dc0a06a2b7f8").as<digest_type>(),
+            // SHA256 hash of the raw message below within the comment delimiters (exclude newline after /*) (do not modify message below).
+/*
+Builtin protocol feature: QUANTELOPE_PQC_DUAL_FINALITY
+Depends on: SAVANNA, QUANTELOPE_PQC_SIGNATURES
+
+Enforces fail-closed Dual-Locked 1.0s Savanna Finality requiring both
+BLS12-381 Quorum Certificates and 0x5051 ML-DSA-65 Quorum Certificates.
+*/
+            { builtin_protocol_feature_t::savanna,
+              builtin_protocol_feature_t::quantelope_pqc_signatures }
+         } )
    ;
 
 

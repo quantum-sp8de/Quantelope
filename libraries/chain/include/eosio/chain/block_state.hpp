@@ -117,9 +117,10 @@ public:
    bool                   is_valid() const  { return validated.load(); }
 
    std::optional<qc_t> get_best_qc() const { return aggregating_qc.get_best_qc(block_num()); } // thread safe
+   std::optional<aggregating_qc_t::dual_qc_t> get_best_dual_qc() const { return aggregating_qc.get_best_dual_qc(block_num(), strong_digest); } // thread safe
    bool received_qc_is_strong() const { return aggregating_qc.received_qc_is_strong(); } // thread safe
    // return true if better qc, thread safe
-   bool set_received_qc(const qc_t& qc) { return aggregating_qc.set_received_qc(qc); }
+   bool set_received_qc(const qc_t& qc, const quantelope::pqc::PqQuorumCertExtensionV2* pq_qc = nullptr) { return aggregating_qc.set_received_qc(qc, pq_qc); }
    // extract the qc_claim from block header finality_extension
    qc_claim_t extract_qc_claim() const;
 
@@ -149,7 +150,7 @@ public:
    finality_data_t get_finality_data();
 
    // connection_id only for logging
-   aggregate_vote_result_t aggregate_vote(uint32_t connection_id, const vote_message& vote); // aggregate vote into aggregating_qc
+   aggregate_vote_result_t aggregate_vote(uint32_t connection_id, const vote_message& vote, bool require_pq_sig = false); // aggregate vote into aggregating_qc
    vote_status_t has_voted(const bls_public_key& key) const;
 
    void verify_qc_signatures(const qc_t& qc) const; // validate qc signatures (slow)
@@ -173,7 +174,8 @@ public:
                const std::optional<qc_t>&               qc,
                const signer_callback_type&              signer,
                const block_signing_authority&           valid_block_signing_authority,
-               const digest_type&                       action_mroot);
+               const digest_type&                       action_mroot,
+               const std::optional<std::vector<uint8_t>>& pq_qc_packed = {});
 
    static std::shared_ptr<block_state> create_if_genesis_block(const block_state_legacy& bsp);
 

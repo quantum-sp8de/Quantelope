@@ -47,9 +47,11 @@ class vote_processor_t {
 
    using emit_vote_signal_func_t = std::function<void(const vote_signal_params&)>;
    using fetch_block_func_t = std::function<block_state_ptr(const block_id_type&)>;
+   using is_pq_dual_func_t  = std::function<bool(const block_state_ptr&)>;
 
    emit_vote_signal_func_t      emit_vote_signal_func;
    fetch_block_func_t           fetch_block_func;
+   is_pq_dual_func_t            is_pq_dual_func;
 
    std::mutex                   mtx;
    vote_index_type              index;
@@ -120,7 +122,8 @@ private:
          auto bsp = get_block(v.msg->block_id, g);
          // g is unlocked
          if (bsp) {
-            aggregate_vote_result_t r = bsp->aggregate_vote(v.connection_id, *v.msg);
+            const bool req_pq = is_pq_dual_func ? is_pq_dual_func(bsp) : false;
+            aggregate_vote_result_t r = bsp->aggregate_vote(v.connection_id, *v.msg, req_pq);
             emit(v.connection_id, r.result, v.msg, r.active_authority, r.pending_authority);
 
             g.lock();
@@ -158,9 +161,10 @@ private:
    }
 
 public:
-   explicit vote_processor_t(emit_vote_signal_func_t&& emit_vote_signal, fetch_block_func_t&& get_block)
+   explicit vote_processor_t(emit_vote_signal_func_t&& emit_vote_signal, fetch_block_func_t&& get_block, is_pq_dual_func_t&& is_pq_dual = {})
       : emit_vote_signal_func(std::move(emit_vote_signal))
       , fetch_block_func(std::move(get_block))
+      , is_pq_dual_func(std::move(is_pq_dual))
    {
       assert(emit_vote_signal_func);
       assert(fetch_block_func);
@@ -242,7 +246,8 @@ public:
                g.lock();
                queue_for_later(connection_id, msg);
             } else {
-               aggregate_vote_result_t r = bsp->aggregate_vote(connection_id, *msg);
+               const bool req_pq = is_pq_dual_func ? is_pq_dual_func(bsp) : false;
+               aggregate_vote_result_t r = bsp->aggregate_vote(connection_id, *msg, req_pq);
                emit(connection_id, r.result, msg, r.active_authority, r.pending_authority);
 
                g.lock();

@@ -3,6 +3,9 @@
 #include <eosio/chain/types.hpp>
 #include <fc/crypto/bls_public_key.hpp>
 #include <fc/crypto/bls_signature.hpp>
+#include <cstdint>
+#include <optional>
+#include <vector>
 
 
 namespace eosio::chain {
@@ -13,10 +16,11 @@ namespace eosio::chain {
    using bls_signature           = fc::crypto::blslib::bls_signature;
 
    struct vote_message {
-      block_id_type       block_id;
-      bool                strong{false};
-      bls_public_key      finalizer_key;
-      bls_signature       sig;
+      block_id_type                       block_id;
+      bool                                strong{false};
+      bls_public_key                      finalizer_key;
+      bls_signature                       sig;
+      std::optional<std::vector<uint8_t>> pq_sig;
 
       auto operator<=>(const vote_message&) const = default;
       bool operator==(const vote_message&) const = default;
@@ -26,4 +30,4 @@ namespace eosio::chain {
 
 } // namespace eosio::chain
 
-FC_REFLECT(eosio::chain::vote_message, (block_id)(strong)(finalizer_key)(sig));
+FC_REFLECT(eosio::chain::vote_message, (block_id)(strong)(finalizer_key)(sig)(pq_sig));

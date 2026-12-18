@@ -651,6 +651,11 @@ REGISTER_CF_HOST_FUNCTION( bls_fp_mod );
 REGISTER_CF_HOST_FUNCTION( bls_fp_mul );
 REGISTER_CF_HOST_FUNCTION( bls_fp_exp ); 
 
+// quantelope_pqc_signatures protocol feature
+REGISTER_CF_HOST_FUNCTION( assert_mldsa65 );
+REGISTER_CF_HOST_FUNCTION( assert_mldsa87 );
+REGISTER_CF_HOST_FUNCTION( assert_wots_sha256 );
+
 } // namespace webassembly
 } // namespace chain
 } // namespace eosio

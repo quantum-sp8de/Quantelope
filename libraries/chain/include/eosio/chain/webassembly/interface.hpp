@@ -1921,6 +1921,14 @@ namespace webassembly {
          */
          int32_t bls_fp_exp(span<const char> base, span<const char> exp, span<char> result) const;
 
+         /**
+          * Quantelope Post-Quantum WASM32 Host Intrinsics (gated by QUANTELOPE_PQC_SIGNATURES = 500001).
+          * Fail-closed via EOS_ASSERT(crypto_api_exception) on any malformed parameter or invalid signature.
+          */
+         void assert_mldsa65(span<const char> pk, span<const char> msg, span<const char> ctx, span<const char> sig) const;
+         void assert_mldsa87(span<const char> pk, span<const char> msg, span<const char> ctx, span<const char> sig) const;
+         void assert_wots_sha256(span<const char> pub_seed, uint32_t leaf_index, span<const char> msg_digest, span<const char> sig, span<const char> expected_pk) const;
+
          // compiler builtins api
          void __ashlti3(legacy_ptr<int128_t>, uint64_t, uint64_t, uint32_t) const;
          void __ashrti3(legacy_ptr<int128_t>, uint64_t, uint64_t, uint32_t) const;

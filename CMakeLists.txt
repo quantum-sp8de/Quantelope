@@ -1,7 +1,8 @@
 cmake_minimum_required( VERSION 3.16 )
 
-project( antelope-spring )
-include(CTest)
+project( quantelope )
+include(CTest) # suppresses DartConfiguration.tcl error
+enable_testing()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules")
 
@@ -16,7 +17,7 @@ set( CXX_STANDARD_REQUIRED ON)
 set(VERSION_MAJOR 1)
 set(VERSION_MINOR 2)
 set(VERSION_PATCH 2)
-# set(VERSION_SUFFIX rc3)
+set(VERSION_SUFFIX quantelope-pqc)
 
 if(VERSION_SUFFIX)
     set(VERSION_FULL "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}-${VERSION_SUFFIX}")
@@ -30,10 +31,10 @@ option(ENABLE_WERROR "Enable `-Werror` compilation flag." Off)
 option(ENABLE_WEXTRA "Enable `-Wextra` compilation flag." Off)
 
 
-set( CLI_CLIENT_EXECUTABLE_NAME cleos )
-set( NODE_EXECUTABLE_NAME nodeos )
-set( KEY_STORE_EXECUTABLE_NAME keosd )
-set( SPRING_UTIL_EXECUTABLE_NAME spring-util )
+set( CLI_CLIENT_EXECUTABLE_NAME cleos CACHE STRING "CLI client binary name" )
+set( NODE_EXECUTABLE_NAME quanteloped CACHE STRING "Quantelope L1 node daemon binary name" )
+set( KEY_STORE_EXECUTABLE_NAME keosd CACHE STRING "Key store daemon binary name" )
+set( SPRING_UTIL_EXECUTABLE_NAME quantelope-util CACHE STRING "Quantelope utility binary name" )
 
 # http://stackoverflow.com/a/18369825
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")

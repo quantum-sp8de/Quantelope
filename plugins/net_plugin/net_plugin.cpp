@@ -542,9 +542,10 @@ namespace eosio {
    constexpr uint16_t proto_savanna = 9;                   // savanna, adds vote_message
    constexpr uint16_t proto_block_nack = 10;               // adds block_nack_message & block_notice_message
    constexpr uint16_t proto_gossip_bp_peers = 11;          // adds gossip_bp_peers_message
+   constexpr uint16_t proto_quantelope = 12;               // quantelope pqc vote_message v2
 #pragma GCC diagnostic pop
 
-   constexpr uint16_t net_version_max = proto_gossip_bp_peers;
+   constexpr uint16_t net_version_max = proto_quantelope;
 
    struct peer_sync_state {
       enum class sync_t {
